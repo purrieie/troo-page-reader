@@ -1,7 +1,7 @@
 // Page reader: a headless browser for the TrooCRO page audit.
 // POST /audit { url, postcode }  (header x-troo-key) → phone read (text before/after opening sections, first-screen text,
 // postcode typed, code-measured UI facts, screenshots) + desktop screenshot. GET / is a health check (also wakes the Space).
-import http from "node:http";
+import http from "node:http"; import crypto from "node:crypto";
 import { chromium } from "playwright";
 
 const KEY = process.env.TROO_KEY || "";
@@ -217,6 +217,25 @@ async function desktopShot(b, url) {
   try { const page = await open(ctx, url); const first = await page.screenshot({ type: "jpeg", quality: 70, timeout: 15000 }).then((x) => "data:image/jpeg;base64," + x.toString("base64")).catch(() => null); const full = await shot(page, 1366); return { ...full, first }; } finally { await ctx.close().catch(() => {}); }
 }
 
+const jobs = new Map();
+// One read: phone first, then the desktop screen with whatever time is left (a read without the desktop screen is still
+// a full read). Limit: 175 s on a small host, 80 s otherwise.
+async function runRead(url, pc) {
+  const t0 = Date.now(), LIMIT = LOW_MEM ? 175000 : 80000; await slot();
+  try {
+    const b = await getBrowser();
+    const dk = () => desktopShot(b, url).catch((e) => ({ error: String(e.message || e).slice(0, 160) }));
+    const late = (ms) => sleep(Math.max(0, ms)).then(() => { throw new Error("took too long"); });
+    let phone, desktop;
+    if (LOW_MEM) {
+      phone = await Promise.race([phoneRead(b, url, pc), late(LIMIT - 20000)]);
+      const left = LIMIT - (Date.now() - t0);
+      desktop = left > 25000 ? await Promise.race([dk(), sleep(left - 3000).then(() => ({ error: "no time left for the desktop screen" }))]) : { error: "no time left for the desktop screen" };
+    } else [phone, desktop] = await Promise.race([Promise.all([phoneRead(b, url, pc), dk()]), late(LIMIT)]);
+    return { ok: true, ms: Date.now() - t0, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null };
+  } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
+  finally { free(); }
+}
 const send = (res, code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) }); res.end(s); };
 http.createServer(async (req, res) => {
   if (req.method === "GET") return send(res, 200, { ok: true, service: "page-reader", busy: running, waiting: queue.length });
@@ -224,14 +243,17 @@ http.createServer(async (req, res) => {
   if (!KEY || req.headers["x-troo-key"] !== KEY) return send(res, 401, { ok: false, reason: "bad key" });
   let body = ""; for await (const c of req) { body += c; if (body.length > 10000) return send(res, 413, { ok: false }); }
   let j; try { j = JSON.parse(body); } catch { return send(res, 400, { ok: false, reason: "bad json" }); }
+  // Reads on a slow host (Render free: a fraction of one CPU) take up to ~3 minutes, longer than one backend request may
+  // last (Supabase free stops a request at 150 s). So a read can run as a job: POST /audit {async:true} answers at once
+  // with a job id, and POST /audit/result {job} answers "pending" until the read is done.
+  for (const [id, x] of jobs) if (Date.now() - x.at > 15 * 60000) jobs.delete(id);
+  if (req.url.startsWith("/audit/result")) {
+    const x = jobs.get(String(j.job || "")); if (!x) return send(res, 200, { ok: false, reason: "unknown or expired read" });
+    if (!x.done) return send(res, 200, { ok: true, pending: true, waited: Math.round((Date.now() - x.at) / 1000) });
+    jobs.delete(String(j.job)); return send(res, 200, x.result);
+  }
   const url = okUrl(j.url); if (!url) return send(res, 400, { ok: false, reason: "bad url" });
-  const t0 = Date.now(); await slot();
-  try {
-    const b = await getBrowser();
-    const pc = String(j.postcode || "").replace(/\D/g, "").slice(0, 8), dk = () => desktopShot(b, url).catch((e) => ({ error: String(e.message || e).slice(0, 160) }));
-    const work = LOW_MEM ? (async () => { const ph = await phoneRead(b, url, pc); return [ph, await dk()]; })() : Promise.all([phoneRead(b, url, pc), dk()]);
-    const [phone, desktop] = await Promise.race([work, sleep(LOW_MEM ? 110000 : 80000).then(() => { throw new Error("took too long"); })]);
-    send(res, 200, { ok: true, ms: Date.now() - t0, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null });
-  } catch (e) { send(res, 200, { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }); }
-  finally { free(); }
+  const pc = String(j.postcode || "").replace(/\D/g, "").slice(0, 8);
+  if (j.async) { const id = crypto.randomUUID(), x = { at: Date.now(), done: false }; jobs.set(id, x); runRead(url, pc).then((r) => { x.result = r; x.done = true; }); return send(res, 200, { ok: true, pending: true, job: id }); }
+  send(res, 200, await runRead(url, pc));
 }).listen(PORT, () => console.log("page-reader on", PORT));
