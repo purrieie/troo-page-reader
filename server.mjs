@@ -30,9 +30,12 @@ async function shot(page, w) {
   const buf = await page.screenshot({ type: "jpeg", quality: 60, fullPage: true, clip: { x: 0, y: 0, width: w, height: Math.min(h, MAX_H) }, timeout: 20000 });
   return { full: "data:image/jpeg;base64," + buf.toString("base64"), w, h: Math.min(h, MAX_H) };
 }
+// Analytics and ad pixels a shopper never sees: blocked, because on a small host their scripts take most of the CPU.
+// Review widgets, chat bubbles and checkout buttons are visible to shoppers, so they still load.
+const TRACKERS = /(google-analytics\.com|googletagmanager\.com|googleadservices\.com|doubleclick\.net|connect\.facebook\.net|facebook\.com\/tr|clarity\.ms|hotjar\.(com|io)|analytics\.tiktok\.com|sc-static\.net|bat\.bing\.com|criteo\.(com|net)|moengage\.com|webengage\.(com|co)|clevertap|netcoresmartech|smartech|luckyorange|mouseflow|segment\.(com|io)|mixpanel\.com|amplitude\.com|nr-data\.net|newrelic\.com|sentry\.io|monorail-edge\.shopifysvc\.com|otlp-http-production\.shopifysvc\.com|s\.pinimg\.com\/ct|snap\.licdn\.com|static\.ads-twitter\.com|mc\.yandex|taboola\.com|outbrain\.com|adroll\.com|wigzo|quantserve|scorecardresearch|cdn\.pdst\.fm|ct\.pinterest\.com|analytics\.google\.com|stats\.g\.doubleclick)/i;
 async function open(ctx, url) {
   const page = await ctx.newPage();
-  await page.route("**/*", (r) => (["media", "websocket"].includes(r.request().resourceType()) ? r.abort() : r.continue()));
+  await page.route("**/*", (r) => (["media", "websocket"].includes(r.request().resourceType()) || TRACKERS.test(r.request().url()) ? r.abort() : r.continue()));
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 });
   await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
   await sleep(1200); await closePopups(page);
@@ -228,9 +231,10 @@ async function runRead(url, pc) {
     const late = (ms) => sleep(Math.max(0, ms)).then(() => { throw new Error("took too long"); });
     let phone, desktop;
     if (LOW_MEM) {
-      phone = await Promise.race([phoneRead(b, url, pc), late(LIMIT - 20000)]);
-      const left = LIMIT - (Date.now() - t0);
-      desktop = left > 25000 ? await Promise.race([dk(), sleep(left - 3000).then(() => ({ error: "no time left for the desktop screen" }))]) : { error: "no time left for the desktop screen" };
+      // 512 MB: a second (desktop-size) page after the long phone read ran the host out of memory and restarted it
+      // (28 Nov, Render free), losing the read. The phone read is what a phone audit needs, so the desktop screen is skipped.
+      phone = await Promise.race([phoneRead(b, url, pc), late(LIMIT - 5000)]);
+      desktop = { error: "desktop screen skipped on the small host" };
     } else [phone, desktop] = await Promise.race([Promise.all([phoneRead(b, url, pc), dk()]), late(LIMIT)]);
     return { ok: true, ms: Date.now() - t0, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null };
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
@@ -238,7 +242,7 @@ async function runRead(url, pc) {
 }
 const send = (res, code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) }); res.end(s); };
 http.createServer(async (req, res) => {
-  if (req.method === "GET") return send(res, 200, { ok: true, service: "page-reader", busy: running, waiting: queue.length });
+  if (req.method === "GET") return send(res, 200, { ok: true, service: "page-reader", busy: running, waiting: queue.length, up_s: Math.round(process.uptime()), jobs: jobs.size, low_mem: LOW_MEM });
   if (req.method !== "POST" || !req.url.startsWith("/audit")) return send(res, 404, { ok: false });
   if (!KEY || req.headers["x-troo-key"] !== KEY) return send(res, 401, { ok: false, reason: "bad key" });
   let body = ""; for await (const c of req) { body += c; if (body.length > 10000) return send(res, 413, { ok: false }); }
