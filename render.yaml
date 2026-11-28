@@ -1,0 +1,14 @@
+# Render Blueprint: one free web service running the page reader in Docker.
+# New > Blueprint > pick this repo. Render asks for TROO_KEY (paste BROWSER_KEY from troocro-v2/.secrets.env).
+services:
+  - type: web
+    name: troo-page-reader
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /
+    envVars:
+      - key: LOW_MEM
+        value: "1"
+      - key: TROO_KEY
+        sync: false

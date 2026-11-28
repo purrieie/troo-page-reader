@@ -20,43 +20,7 @@ function okUrl(u) {
     return x.href; } catch { return null; }
 }
 
-// Runs inside the page: text on the first screen, text visible now, and UI facts measured from the layout.
-const MEASURE = (foldH) => {
-  const vis = (e) => { const s = getComputedStyle(e); if (s.display === "none" || s.visibility === "hidden" || +s.opacity === 0) return false; const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
-  const leaves = [...document.querySelectorAll("body *")].filter((e) => !["SCRIPT", "STYLE", "NOSCRIPT", "SVG", "PATH"].includes(e.tagName) && [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 1) && vis(e));
-  const fold = leaves.filter((e) => { const r = e.getBoundingClientRect(); return r.top < foldH && r.bottom > 0; }).map((e) => e.innerText.trim()).filter(Boolean);
-  // contrast
-  const rgb = (c) => { const m = c.match(/rgba?\(([^)]+)\)/); if (!m) return null; const p = m[1].split(",").map((x) => parseFloat(x)); return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 }; };
-  const lum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b); };
-  const bgOf = (e) => { for (let x = e; x; x = x.parentElement) { const s = getComputedStyle(x); if (s.backgroundImage && s.backgroundImage !== "none") return null; const c = rgb(s.backgroundColor); if (c && c.a > 0.9) return c; } return { r: 255, g: 255, b: 255, a: 1 }; };
-  let checked = 0, lowContrast = 0, small = 0, minFont = 99; const lowEx = [], smallEx = [];
-  for (const e of leaves.slice(0, 1500)) {
-    const s = getComputedStyle(e), fs = parseFloat(s.fontSize), t = e.innerText.trim().slice(0, 60); if (!t || t.length < 3) continue;
-    checked++; minFont = Math.min(minFont, fs); if (fs < 12) { small++; if (smallEx.length < 4) smallEx.push(`${t} (${fs}px)`); }
-    const fg = rgb(s.color), bg = bgOf(e); if (!fg || !bg) continue;
-    const L1 = lum(fg), L2 = lum(bg), ratio = (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05);
-    const large = fs >= 24 || (fs >= 18.66 && +s.fontWeight >= 700);
-    if (ratio < (large ? 3 : 4.5)) { lowContrast++; if (lowEx.length < 5) lowEx.push(`${t} (${ratio.toFixed(1)}:1)`); }
-  }
-  // tap targets (phone): links/buttons/inputs smaller than 44px on a side, outside header/footer menus
-  const taps = [...document.querySelectorAll("a[href],button,input:not([type=hidden]),select,[role=button],summary")].filter((e) => vis(e) && !e.closest("footer"));
-  const smallTaps = taps.filter((e) => { const r = e.getBoundingClientRect(); return r.width < 44 && r.height < 44; });
-  // add to cart
-  const atcs = [...document.querySelectorAll("button,input[type=submit],a,[role=button]")].filter((e) => vis(e) && /add to (cart|bag|basket)|buy (it )?now|order now/i.test((e.innerText || e.value || e.getAttribute("aria-label") || "").trim()));
-  const atc = atcs[0]; const ar = atc ? atc.getBoundingClientRect() : null;
-  const price = /(₹|rs\.?\s?\d|\$\s?\d|€\s?\d|£\s?\d|mrp)/i.test(fold.join(" "));
-  return { before: document.body.innerText, fold: fold.join("\n"),
-    ui: { text_checked: checked, low_contrast: lowContrast, low_contrast_examples: lowEx, small_text: small, small_text_examples: smallEx, min_font_px: minFont === 99 ? null : minFont,
-      tap_targets: taps.length, small_tap_targets: smallTaps.length, small_tap_examples: smallTaps.slice(0, 5).map((e) => (e.innerText || e.getAttribute("aria-label") || e.tagName).trim().slice(0, 40)),
-      cta_found: !!atc, cta_text: atc ? (atc.innerText || atc.value || "").trim().slice(0, 40) : null, cta_above_fold: ar ? ar.top < foldH && ar.bottom > 0 : null, cta_height_px: ar ? Math.round(ar.height) : null,
-      price_above_fold: price, page_height_px: document.documentElement.scrollHeight, sideways_scroll: document.documentElement.scrollWidth > innerWidth + 4,
-      images_above_fold: [...document.images].filter((i) => { const r = i.getBoundingClientRect(); return vis(i) && r.top < foldH && r.width > 120; }).length } };
-};
-const STICKY = () => [...document.querySelectorAll("button,input[type=submit],a,[role=button]")].some((e) => {
-  const r = e.getBoundingClientRect(); if (!(r.width > 0 && r.top >= 0 && r.bottom <= innerHeight)) return false;
-  if (!/add to (cart|bag|basket)|buy (it )?now|order now/i.test((e.innerText || e.value || "").trim())) return false;
-  for (let x = e; x; x = x.parentElement) { const p = getComputedStyle(x).position; if (p === "fixed" || p === "sticky") return true; } return false; });
-
+import { MEASURE, DOMREAD, STICKY, REVIEWS } from "./page-fns.mjs";
 async function closePopups(page) {
   await page.keyboard.press("Escape").catch(() => {});
   await page.evaluate(() => { for (const e of document.querySelectorAll('[aria-label*="close" i],[class*="close" i][role=button],button[class*="close" i],.klaviyo-close-form,.needsclick button[aria-label]')) { const r = e.getBoundingClientRect(); const d = e.closest('[role=dialog],[aria-modal=true],[class*="popup" i],[class*="modal" i]'); if (d && r.width > 0) try { e.click(); } catch {} } }).catch(() => {});
@@ -72,7 +36,21 @@ async function open(ctx, url) {
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 });
   await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
   await sleep(1200); await closePopups(page);
+  await settle(page);
   return page;
+}
+// Wait until the page stops changing: review stars, prices and badges from apps (Judge.me, Yotpo, offer widgets) often
+// arrive after the network first goes quiet (live UI check: "4.7 | 128 Reviews" was missing from the first screen).
+// Quiet = no new content for 1.5 s, first-screen images loaded and fonts ready; at most 6 s.
+async function settle(page, quiet = 1500, max = 6000) {
+  await page.evaluate(async ({ quiet, max }) => {
+    const t0 = Date.now(); let last = Date.now();
+    const mo = new MutationObserver(() => { last = Date.now(); }); mo.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["src"] }); // style/class churn from sliders and animations is not new content
+    const imgsReady = () => [...document.images].filter((i) => { const r = i.getBoundingClientRect(); return r.top < innerHeight && r.bottom > 0 && r.width > 40; }).every((i) => i.complete);
+    try { await Promise.race([document.fonts ? document.fonts.ready : null, new Promise((r) => setTimeout(r, 3000))]); } catch {}
+    while (Date.now() - t0 < max) { if (Date.now() - last >= quiet && imgsReady()) break; await new Promise((r) => setTimeout(r, 250)); }
+    mo.disconnect();
+  }, { quiet, max }).catch(() => {});
 }
 
 async function phoneRead(b, url, postcode) {
@@ -81,46 +59,162 @@ async function phoneRead(b, url, postcode) {
   const steps = [];
   try {
     const page = await open(ctx, url); const home = page.url();
+    // A bot-check or block page is reported as such, never read as the product (spec: "reported as not reached").
+    const gate = await page.evaluate(() => `${document.title} ${(document.body && document.body.innerText || "").slice(0, 600)}`).catch(() => "");
+    if (/just a moment|attention required|verify you are human|access (blocked|denied)|request blocked|are you a robot|captcha|checking your browser|unusual traffic/i.test(gate) && gate.length < 1200)
+      return { ok: false, blocked: true, reason: "The store showed a bot check or block page to the reader." };
     const m = await page.evaluate(MEASURE, 844); steps.push("measured first screen");
+    const dom = await page.evaluate(DOMREAD).catch(() => null);
     const foldShot = await page.screenshot({ type: "jpeg", quality: 60, timeout: 15000 }).then((x) => "data:image/jpeg;base64," + x.toString("base64")).catch(() => null);
     const full = await shot(page, 390).catch(() => null);
+    // The first three phone screens as separate, legible images (a 390x9000 strip is shrunk to mush for a model).
+    const screens = [];
+    for (let k = 0; k < 3; k++) {
+      const h = await page.evaluate(() => document.documentElement.scrollHeight).catch(() => 0); if (k * 844 >= h) break;
+      await page.evaluate((y) => window.scrollTo(0, y), k * 844).catch(() => {}); await sleep(450);
+      const x = await page.screenshot({ type: "jpeg", quality: 70, timeout: 15000 }).catch(() => null); if (x) screens.push("data:image/jpeg;base64," + x.toString("base64"));
+    }
+    await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
     await page.evaluate(() => window.scrollTo(0, Math.min(2200, document.documentElement.scrollHeight / 2))); await sleep(700);
     m.ui.sticky_cta = await page.evaluate(STICKY).catch(() => null);
     await page.evaluate(() => window.scrollTo(0, 0));
     // open every collapsed section in the main page (not menus, not links that leave the page)
     const opened = await page.evaluate(() => {
-      let n = 0; document.querySelectorAll("details:not([open])").forEach((d) => { if (!d.closest("header,nav,footer,[role=dialog]")) { d.open = true; n++; } });
+      // Never open site menus or drawers: they cover the page (custom elements like <header-drawer> are not <header>).
+      const MENU = 'header,nav,footer,[role=dialog],[role=navigation],[class*="drawer" i],[class*="menu" i],[class*="header" i],[id*="menu" i],[id*="drawer" i],[id*="header" i]';
+      // Class-based guards never match <body>/<html> (Minimalist's body has class "header-loaded": every section was skipped).
+      const inMenu = (e) => { for (let x = e; x && x !== document.body && x !== document.documentElement; x = x.parentElement) if (x.matches(MENU)) return true; return false; };
+      let n = 0; document.querySelectorAll("details:not([open])").forEach((d) => { if (!inMenu(d)) { d.open = true; n++; } });
       const sel = '[aria-expanded="false"],.accordion__title,.collapsible-trigger,[data-accordion-trigger],[class*="accordion" i] > button,[class*="tab" i][role=tab]';
       for (const e of [...document.querySelectorAll(sel)].slice(0, 60)) {
-        if (e.closest("header,nav,footer,[role=dialog],[class*=drawer i],[class*=menu i]")) continue;
+        if (inMenu(e)) continue;
         const href = e.tagName === "A" ? e.getAttribute("href") || "" : ""; if (href && !href.startsWith("#") && !href.startsWith("javascript")) continue;
         try { e.click(); n++; } catch {}
-      } return n; }).catch(() => 0);
+      }
+      // Theme toggles with no aria state (custom elements such as <toggle-tab>, Minimalist): a short section title whose
+      // content panel is hidden gets one tap. A title whose panel already shows is left alone (a tap would close it).
+      const TITLE = /^(product )?(description|details|product details|how to use|directions( for use)?|usage|ingredients|all ingredients|key ingredients|benefits|key benefits|shipping|delivery|returns?|returns? (&|and) exchanges?|faqs?|size (chart|guide)|material|materials? (&|and) care|care|specifications?|specs|features|key features|what'?s inside|nutrition(al)? (info|information|facts)|warranty|about( the product)?)\s*[+−-]?$/i;
+      const hiddenText = (c) => c && c.offsetHeight === 0 && (c.textContent || "").trim().length >= 20;
+      for (const e of document.querySelectorAll("toggle-tab,[class*='toggle' i],[class*='collaps' i],button,[role=button],h2,h3,h4,h5,div,span,p")) {
+        if (n >= 80 || e.children.length > 4 || inMenu(e)) continue;
+        const t = (e.innerText || "").trim(); if (!t || t.length > 40 || !TITLE.test(t)) continue;
+        // The hidden panel: named by aria-controls, the next sibling, a hidden child (panel inside the toggle), or the
+        // title's container's next hidden child.
+        const own = [...e.children].find(hiddenText), box = e.parentElement;
+        const panel = (e.getAttribute("aria-controls") && document.getElementById(e.getAttribute("aria-controls"))) || own || (hiddenText(e.nextElementSibling) ? e.nextElementSibling : null) || (box && hiddenText(box.nextElementSibling) && box.children.length <= 2 ? box.nextElementSibling : null);
+        if (!hiddenText(panel)) continue;
+        try { e.click(); n++; } catch {}
+      }
+      return n; }).catch(() => 0);
     await sleep(1200); if (page.url() !== home) { await page.goBack().catch(() => {}); await sleep(1500); }
     steps.push(`opened ${opened} sections`);
-    // type the public postcode
+    // If a menu, drawer or popup now covers the middle of the screen, close it before the postcode step.
+    const covered = async () => page.evaluate(() => { const h = document.elementFromPoint(innerWidth / 2, innerHeight / 2); if (!h) return false;
+      for (let x = h; x && x !== document.body; x = x.parentElement) { const s = getComputedStyle(x), r = x.getBoundingClientRect(); if ((s.position === "fixed" || s.position === "sticky") && r.width >= innerWidth * 0.8 && r.height >= innerHeight * 0.5) return true; } return false; }).catch(() => false);
+    if (await covered()) {
+      await page.keyboard.press("Escape").catch(() => {}); await sleep(500);
+      if (await covered()) await page.evaluate(() => { document.querySelectorAll("details[open]").forEach((d) => { const r = d.getBoundingClientRect(); if (r.height >= innerHeight * 0.5 || d.querySelector('[class*="drawer" i],[class*="menu" i]')) d.open = false; });
+        const c = [...document.querySelectorAll('[aria-label*="close" i],button[class*="close" i],[class*="close" i][role=button]')].find((e) => e.getBoundingClientRect().width > 0); if (c) c.click(); }).catch(() => {});
+      await sleep(600); steps.push((await covered()) ? "an overlay still covers the page" : "closed an overlay");
+    }
+    // type the public postcode. Many stores hide the field until a "Check" / "Enter pincode" tap opens a small overlay,
+    // so: look for a visible field; if none, tap the delivery-check trigger and look again (overlays allowed).
     let pin = "none", delivery = null;
     if (postcode) {
-      await page.evaluate(() => { const i = [...document.querySelectorAll("input")].find((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !e.closest("header,nav,footer,[role=dialog]") && /pin ?code|pincode|zip|postal|post ?code|delivery|check/i.test([e.name, e.placeholder, e.id, e.getAttribute("aria-label")].join(" ")) && !/email|phone|search|qty|quantity/i.test([e.name, e.type, e.placeholder].join(" ")); }); if (i) i.setAttribute("data-troo-pin", "1"); }).catch(() => {});
+      const findPin = (overlay) => page.evaluate((overlay) => {
+        document.querySelectorAll("[data-troo-pin]").forEach((e) => e.removeAttribute("data-troo-pin"));
+        const i = [...document.querySelectorAll("input")].find((e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+          return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && !e.closest(overlay ? "header,nav,footer" : "header,nav,footer,[role=dialog]") && e.type !== "hidden"
+            && /pin ?code|pincode|zip|postal|post ?code|delivery|check|location|area/i.test([e.name, e.placeholder, e.id, e.getAttribute("aria-label")].join(" ")) && !/email|phone|qty|quantity|coupon|gift ?card/i.test([e.name, e.type, e.placeholder, e.id].join(" ")) && e.type !== "search" && e.name !== "q" && !/^search/i.test(e.id || ""); });
+        if (i) i.setAttribute("data-troo-pin", "1"); return !!i; }, overlay).catch(() => false);
+      let found = await findPin(false);
+      if (!found) {
+        const tapped = await page.evaluate(() => {
+          const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth && getComputedStyle(e).visibility !== "hidden"; };
+          const txt = (e) => (e.innerText || "").replace(/\s+/g, " ").trim();
+          const near = (e) => { let x = e; for (let k = 0; k < 4 && x.parentElement; k++) x = x.parentElement; return txt(x); };
+          const all = [...document.querySelectorAll("button,a,[role=button],div,span,p,label")].filter((e) => vis(e) && !e.closest("header,nav,footer") && txt(e).length < 60);
+          const isBtn = (e) => e.matches("button,a,[role=button]");
+          const exact = (e) => /^(check|check now|change|check pincode|check delivery|check availability)$/i.test(txt(e)) && /pin ?code|deliver/i.test(near(e));
+          const label = (e) => /enter (your )?(delivery )?pin ?code|check (delivery|pincode|availability)|delivery (date|estimate)/i.test(txt(e));
+          const t = all.find((e) => isBtn(e) && exact(e)) || all.find(exact) || all.find((e) => isBtn(e) && label(e)) || all.find(label);
+          if (!t) return false;
+          let area = t; for (let k = 0; k < 4 && area.parentElement; k++) { area = area.parentElement; if (/deliver/i.test(txt(area))) break; }
+          area.setAttribute("data-troo-delivery", "1"); t.setAttribute("data-troo-pintrigger", "1"); return `${t.tagName} "${txt(t).slice(0, 30)}"`; }).catch(() => false);
+        if (tapped) {
+          await page.locator("[data-troo-pintrigger]").first().click({ timeout: 4000 }).catch(() => page.locator("[data-troo-pintrigger]").first().click({ timeout: 3000, force: true }).catch(() => {}));
+          for (let k = 0; k < 4 && !found; k++) { await sleep(700); found = await findPin(true); }
+          steps.push("tapped the delivery check: " + tapped);
+          if (process.env.TROO_DEBUG) await page.screenshot({ path: process.env.TROO_DEBUG + "/after-tap.jpg", type: "jpeg", quality: 50 }).catch(() => {});
+        }
+      }
       const inp = page.locator("[data-troo-pin]").first();
-      if (await inp.count().catch(() => 0)) {
+      if (found && await inp.count().catch(() => 0)) {
         try {
-          await inp.scrollIntoViewIfNeeded({ timeout: 3000 }); await inp.fill(postcode, { timeout: 4000 }); pin = "typed";
-          const btn = inp.locator("xpath=ancestor::*[self::form or self::div][1]//button").first();
-          if (await btn.count()) await btn.click({ timeout: 3000 }).catch(() => inp.press("Enter")); else await inp.press("Enter");
-          await sleep(3500); if (page.url() !== home) { await page.goBack().catch(() => {}); await sleep(1500); pin = "typed, page changed"; }
-          delivery = await inp.evaluate((e) => { let x = e; for (let i = 0; i < 4 && x.parentElement; i++) x = x.parentElement; return x.innerText.trim().slice(0, 400); }).catch(() => null);
+          // Type key by key: some React forms ignore a programmatic fill (Puma showed "0 char" after fill).
+          await inp.scrollIntoViewIfNeeded({ timeout: 3000 }); await inp.click({ timeout: 3000 }).catch(() => {}); await inp.fill("", { timeout: 3000 }).catch(() => {});
+          await inp.pressSequentially(postcode, { delay: 60, timeout: 6000 });
+          if ((await inp.inputValue().catch(() => "")) !== postcode) await inp.fill(postcode, { timeout: 4000 }).catch(() => {});
+          pin = "typed";
+          await sleep(1800);
+          // Location pickers (map + search): pick the first suggestion for the postcode, then confirm.
+          const picked = await page.evaluate((pc) => {
+            const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.top < innerHeight; };
+            const opts = [...document.querySelectorAll('[role=option],li,button,[role=button],div')].filter((e) => vis(e) && !e.matches("input") && !e.querySelector("input") && e.children.length < 6 && new RegExp(pc + "|mumbai", "i").test(e.innerText || "") && (e.innerText || "").length < 160);
+            // one suggestion, not the list: the shortest matching block, then the highest on screen
+            const local = (e) => (/india|mumbai|maharashtra/i.test(e.innerText || "") ? 0 : 1); // the public postcode is Mumbai's
+            const o = opts.sort((a, b) => local(a) - local(b) || (a.innerText || "").length - (b.innerText || "").length || a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0]; if (!o) return null;
+            const target = o.closest('[role=option],li,button,[role=button]') || o; target.click(); return (target.innerText || "").replace(/\s+/g, " ").slice(0, 80); }, postcode).catch(() => null);
+          if (picked) { steps.push("picked " + picked); await sleep(1500);
+            const ok = page.locator("button", { hasText: /^(confirm( location)?|apply|save|done|submit|update|proceed|continue)$/i }).first();
+            for (let k = 0; k < 6; k++) { if (await ok.count() && await ok.isEnabled().catch(() => false)) break; await sleep(500); }
+            if (await ok.count()) { await ok.click({ timeout: 4000 }).catch(() => {}); steps.push("confirmed location"); }
+            await sleep(4000); }
+          else {
+            const btn = inp.locator("xpath=ancestor::*[self::form or self::div][1]//button").first();
+            if (await btn.count()) await btn.click({ timeout: 3000 }).catch(() => inp.press("Enter")); else await inp.press("Enter");
+            await sleep(3500);
+          }
+          if (page.url() !== home) { await page.goBack().catch(() => {}); await sleep(1500); pin = "typed, page changed"; }
+          delivery = await page.evaluate((pc) => { const t = (x) => (x.innerText || "").replace(/\s+/g, " ").trim();
+            // The result can land outside the area that held the field (location pickers): prefer a block with a date.
+            const dated = (s) => /\b(by|within|expected|arrives?|get it|tomorrow|today|\d+\s*(-|to)\s*\d+\s*days|\d+\s*days)\b|\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+\d|\b\d{1,2}(st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)/i.test(s);
+            // Policy lines ("damaged items must be reported within 24 hours of delivery") are not a delivery result.
+            const realDate = (s) => /\b(tomorrow|today|(mon|tue|wed|thu|fri|sat|sun)[a-z]*|\d{1,2}(st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}|\d+\s*(-|to)\s*\d+\s*(business |working )?days)\b/i.test(s);
+            const policy = (s) => !realDate(s) && /\b(return|refund|exchange|damaged|defective|incorrect|reported|cancell?ation|replacement polic)/i.test(s);
+            const a = document.querySelector("[data-troo-delivery]"); const at = a ? t(a) : "";
+            if (at && dated(at) && !policy(at)) return at.slice(0, 400);
+            const needs = [...document.querySelectorAll("div, p, span")].map(t).find((s) => s.length < 120 && /select (your |a )?(size|variant|colou?r).{0,30}(deliver|date)/i.test(s));
+            if (needs) return needs; // the store shows a date only after a size is picked
+            const c = [...document.querySelectorAll("main div, main section, div, p, span")].filter((e) => { const s = t(e); return s.length > 8 && s.length < 400 && /deliver|dispatch|ships?|arriv|expected/i.test(s) && dated(s) && !policy(s) && !e.closest("header,nav,footer"); });
+            return c.length ? t(c.sort((x, y) => t(x).length - t(y).length)[0]).slice(0, 400) : (at ? at.slice(0, 400) : null); }, postcode).catch(() => null);
           steps.push("typed postcode");
         } catch (e) { steps.push("postcode field found, typing failed"); }
       } else steps.push("no postcode field");
     }
     const after = await page.evaluate(() => document.body.innerText).catch(() => "");
-    return { ok: true, before: m.before, fold: m.fold, after, ui: m.ui, postcode: pin, delivery, sections_opened: opened, fold_shot: foldShot, shot: full, steps, final_url: page.url() };
+    // Scroll down in steps so lazy review widgets load, then read the reviews shown on the page.
+    for (let k = 0; k < 14; k++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(250); }
+    await sleep(1500);
+    let reviews = await page.evaluate(REVIEWS).catch(() => null);
+    // Fewer than 15 shown: press the review widget's "load more" button up to 4 times (only reveals more reviews).
+    for (let k = 0; k < 4 && reviews && reviews.reviews.length && reviews.reviews.length < 15; k++) {
+      const more = page.locator("button,a,[role=button]").filter({ hasText: /^\s*(load|show|see|view|read)\s+more(\s+reviews)?\s*$|^\s*more reviews\s*$|^\s*next\s*(page)?\s*[›»>]?\s*$/i });
+      const n = await more.count().catch(() => 0); let hit = null;
+      for (let i = 0; i < n && !hit; i++) { const el = more.nth(i); if (await el.evaluate((e) => !!e.closest("[class*='review' i],[id*='review' i]") && !e.closest("header,nav,footer")).catch(() => false) && await el.isVisible().catch(() => false)) hit = el; }
+      if (!hit) break;
+      await hit.click({ timeout: 3000 }).catch(() => {}); await sleep(1800);
+      const again = await page.evaluate(REVIEWS).catch(() => null);
+      if (!again || again.reviews.length <= reviews.reviews.length) break;
+      reviews = again;
+    }
+    if (reviews && reviews.reviews.length) steps.push(`read ${reviews.reviews.length} reviews shown on the page`);
+    return { ok: true, reviews, before: m.before, chrome: m.chrome, fold: m.fold, after, ui: m.ui, facts: m.facts, dom, screens, postcode: pin, delivery, sections_opened: opened, fold_shot: foldShot, shot: full, steps, final_url: page.url() };
   } finally { await ctx.close().catch(() => {}); }
 }
 async function desktopShot(b, url) {
   const ctx = await b.newContext({ viewport: { width: 1366, height: 900 }, deviceScaleFactor: 1, locale: "en-IN" });
-  try { const page = await open(ctx, url); return await shot(page, 1366); } finally { await ctx.close().catch(() => {}); }
+  try { const page = await open(ctx, url); const first = await page.screenshot({ type: "jpeg", quality: 70, timeout: 15000 }).then((x) => "data:image/jpeg;base64," + x.toString("base64")).catch(() => null); const full = await shot(page, 1366); return { ...full, first }; } finally { await ctx.close().catch(() => {}); }
 }
 
 const send = (res, code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) }); res.end(s); };
