@@ -8,6 +8,7 @@ const KEY = process.env.TROO_KEY || "";
 const PORT = Number(process.env.PORT || 7860);
 const MAX_H = 9000; // screenshot height cap, px
 const LOW_MEM = process.env.LOW_MEM === "1"; // small hosts (Render free, 512 MB): one page at a time
+const IMG_CAP = 2 * 1024 * 1024, PIXEL = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
 let browser = null, running = 0; const queue = [];
 const getBrowser = async () => (browser && browser.isConnected() ? browser : (browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", ...(LOW_MEM ? ["--no-zygote", "--renderer-process-limit=2", "--js-flags=--max-old-space-size=256"] : [])] })));
 const slot = () => new Promise((res) => { if (running < (LOW_MEM ? 1 : 2)) { running++; res(); } else queue.push(res); });
@@ -35,7 +36,18 @@ async function shot(page, w) {
 const TRACKERS = /(google-analytics\.com|googletagmanager\.com|googleadservices\.com|doubleclick\.net|connect\.facebook\.net|facebook\.com\/tr|clarity\.ms|hotjar\.(com|io)|analytics\.tiktok\.com|sc-static\.net|bat\.bing\.com|criteo\.(com|net)|moengage\.com|webengage\.(com|co)|clevertap|netcoresmartech|smartech|luckyorange|mouseflow|segment\.(com|io)|mixpanel\.com|amplitude\.com|nr-data\.net|newrelic\.com|sentry\.io|monorail-edge\.shopifysvc\.com|otlp-http-production\.shopifysvc\.com|s\.pinimg\.com\/ct|snap\.licdn\.com|static\.ads-twitter\.com|mc\.yandex|taboola\.com|outbrain\.com|adroll\.com|wigzo|quantserve|scorecardresearch|cdn\.pdst\.fm|ct\.pinterest\.com|analytics\.google\.com|stats\.g\.doubleclick)/i;
 async function open(ctx, url) {
   const page = await ctx.newPage();
-  await page.route("**/*", (r) => (["media", "websocket"].includes(r.request().resourceType()) || TRACKERS.test(r.request().url()) ? r.abort() : r.continue()));
+  await page.route("**/*", async (r) => {
+    const type = r.request().resourceType();
+    if (["media", "websocket"].includes(type) || TRACKERS.test(r.request().url())) return r.abort();
+    // Small host: one oversized image (a 7 MB photo decodes to ~100 MB) can run Chrome out of memory and restart the
+    // reader mid-read (troopod.io, 29 Nov: 21 MB of photos). Images over IMG_CAP become a blank pixel. Store product
+    // images come resized from the CDN and stay far under it.
+    if (LOW_MEM && type === "image") {
+      try { const res = await r.fetch({ timeout: 15000 }); const body = await res.body(); return body.length > IMG_CAP ? r.fulfill({ status: 200, contentType: "image/gif", body: PIXEL }) : r.fulfill({ response: res, body }); }
+      catch { return r.abort().catch(() => {}); }
+    }
+    return r.continue();
+  });
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 });
   await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
   await sleep(1200); await closePopups(page);
