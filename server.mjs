@@ -10,7 +10,9 @@ const MAX_H = 9000; // screenshot height cap, px
 const LOW_MEM = process.env.LOW_MEM === "1"; // small hosts (Render free, 512 MB): one page at a time
 const IMG_CAP = 2 * 1024 * 1024, PIXEL = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
 let browser = null, running = 0; const queue = [];
-const getBrowser = async () => (browser && browser.isConnected() ? browser : (browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", ...(LOW_MEM ? ["--no-zygote", "--renderer-process-limit=2", "--js-flags=--max-old-space-size=256"] : [])] })));
+const getBrowser = async () => (browser && browser.isConnected() ? browser : (browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", ...(LOW_MEM ? ["--no-zygote", "--renderer-process-limit=2", "--js-flags=--max-old-space-size=256",
+  // 512 MB: embedded widgets (chat, reviews, payment frames) each got their own Chrome process; share one (Giva, 30 Nov)
+  "--disable-site-isolation-trials", "--disable-features=site-per-process,IsolateOrigins,TranslateUI,OptimizationHints,MediaRouter", "--disable-extensions", "--mute-audio"] : [])] })));
 const slot = () => new Promise((res) => { if (running < (LOW_MEM ? 1 : 2)) { running++; res(); } else queue.push(res); });
 const free = () => { const n = queue.shift(); if (n) n(); else running--; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -34,7 +36,11 @@ async function shot(page, w) {
 // Analytics and ad pixels a shopper never sees: blocked, because on a small host their scripts take most of the CPU.
 // Review widgets, chat bubbles and checkout buttons are visible to shoppers, so they still load.
 const TRACKERS = /(google-analytics\.com|googletagmanager\.com|googleadservices\.com|doubleclick\.net|connect\.facebook\.net|facebook\.com\/tr|clarity\.ms|hotjar\.(com|io)|analytics\.tiktok\.com|sc-static\.net|bat\.bing\.com|criteo\.(com|net)|moengage\.com|webengage\.(com|co)|clevertap|netcoresmartech|smartech|luckyorange|mouseflow|segment\.(com|io)|mixpanel\.com|amplitude\.com|nr-data\.net|newrelic\.com|sentry\.io|monorail-edge\.shopifysvc\.com|otlp-http-production\.shopifysvc\.com|s\.pinimg\.com\/ct|snap\.licdn\.com|static\.ads-twitter\.com|mc\.yandex|taboola\.com|outbrain\.com|adroll\.com|wigzo|quantserve|scorecardresearch|cdn\.pdst\.fm|ct\.pinterest\.com|analytics\.google\.com|stats\.g\.doubleclick)/i;
-async function open(ctx, url) {
+// Lite read (a retry after this page ran the small host out of memory, Giva 30 Nov): the store's own code, Shopify and
+// the review apps load; other sites' scripts and frames (chat, marketing, payment widgets, recommendation apps) do not.
+const LITE_OK = /(judge\.me|judgeme|loox\.io|yotpo|okendo|stamped\.io|reviews\.io|trustpilot|shopify|shopifycdn|cdn\.shopify\.com|jquery|jsdelivr|unpkg|cloudflare\.com\/ajax|googleapis\.com|gstatic\.com)/i;
+const siteOf = (h) => String(h || "").toLowerCase().split(".").slice(-2).join(".");
+async function open(ctx, url, lite = false) {
   const page = await ctx.newPage();
   // Stay on the product page: a script that moves the page to another site (Giva on Render, 30 Nov: a foreign visitor,
   // or a confirmed location, is sent to checkout.giva.co, which loads as a browser error page) is cancelled, so the
@@ -44,10 +50,20 @@ async function open(ctx, url) {
   await page.route("**/*", async (r) => {
     const type = r.request().resourceType();
     if (["media", "websocket"].includes(type) || TRACKERS.test(r.request().url())) return r.abort();
+    if (lite && ["script", "document", "xhr", "fetch"].includes(type) && !(type === "document" && r.request().frame() === page.mainFrame())) {
+      let h = ""; try { h = new URL(r.request().url()).hostname; } catch { /* data: or blob: */ }
+      if (h && siteOf(h) !== siteOf(new URL(url).hostname) && !LITE_OK.test(r.request().url())) return r.abort();
+    }
     // Small host: one oversized image (a 7 MB photo decodes to ~100 MB) can run Chrome out of memory and restart the
     // reader mid-read (troopod.io, 29 Nov: 21 MB of photos). Images over IMG_CAP become a blank pixel. Store product
     // images come resized from the CDN and stay far under it.
     if (LOW_MEM && type === "image") {
+      // Shopify's image server resizes on request: ask for phone-width images instead of the full photos (a decoded
+      // 2000 px photo is ~16 MB; the reader's phone screen is 390 px wide). Not held in the reader's own memory.
+      const u0 = r.request().url();
+      if (/\/cdn\/shop\/|cdn\.shopify\.com\//.test(u0) && !/\.svg(\?|$)/i.test(u0)) {
+        try { const u = new URL(u0); const w = +u.searchParams.get("width") || 0; if (!w || w > 800) { u.searchParams.set("width", "800"); u.searchParams.delete("height"); } return r.continue({ url: u.href }).catch(() => r.abort().catch(() => {})); } catch { return r.continue().catch(() => {}); }
+      }
       try { const res = await r.fetch({ timeout: 15000 }); const body = await res.body(); return body.length > IMG_CAP ? r.fulfill({ status: 200, contentType: "image/gif", body: PIXEL }) : r.fulfill({ response: res, body }); }
       catch { return r.abort().catch(() => {}); }
     }
@@ -75,12 +91,12 @@ async function settle(page, quiet = 1500, max = 6000) {
   }, { quiet, max }).catch(() => {});
 }
 
-async function phoneRead(b, url, postcode) {
+async function phoneRead(b, url, postcode, lite = false) {
   const ctx = await b.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true, locale: "en-IN",
     userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1" });
-  const steps = [];
+  const steps = lite ? ["lite read: other sites' scripts and frames skipped (this page had run the reader out of memory)"] : [];
   try {
-    const page = await open(ctx, url); const home = page.url();
+    const page = await open(ctx, url, lite); const home = page.url();
     // A bot-check or block page is reported as such, never read as the product (spec: "reported as not reached").
     const gate = await page.evaluate(() => `${document.title} ${(document.body && document.body.innerText || "").slice(0, 600)}`).catch(() => "");
     if (/just a moment|attention required|verify you are human|access (blocked|denied)|request blocked|are you a robot|captcha|checking your browser|unusual traffic/i.test(gate) && gate.length < 1200)
@@ -242,7 +258,7 @@ async function desktopShot(b, url) {
 const jobs = new Map();
 // One read: phone first, then the desktop screen with whatever time is left (a read without the desktop screen is still
 // a full read). Limit: 175 s on a small host, 80 s otherwise.
-async function runRead(url, pc) {
+async function runRead(url, pc, lite = false) {
   // The clock starts once this read has the browser: time spent waiting behind another read does not count (Giva, 30 Nov:
   // a read queued behind another had ~40 s left and was cut off, so the audit said "not a product page").
   const LIMIT = LOW_MEM ? 175000 : 80000; await slot(); const t0 = Date.now();
@@ -254,10 +270,10 @@ async function runRead(url, pc) {
     if (LOW_MEM) {
       // 512 MB: a second (desktop-size) page after the long phone read ran the host out of memory and restarted it
       // (28 Nov, Render free), losing the read. The phone read is what a phone audit needs, so the desktop screen is skipped.
-      phone = await Promise.race([phoneRead(b, url, pc), late(LIMIT - 5000)]);
+      phone = await Promise.race([phoneRead(b, url, pc, lite), late(LIMIT - 5000)]);
       desktop = { error: "desktop screen skipped on the small host" };
-    } else [phone, desktop] = await Promise.race([Promise.all([phoneRead(b, url, pc), dk()]), late(LIMIT)]);
-    return { ok: true, ms: Date.now() - t0, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null };
+    } else [phone, desktop] = await Promise.race([Promise.all([phoneRead(b, url, pc, lite), dk()]), late(LIMIT)]);
+    return { ok: true, ms: Date.now() - t0, lite, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null };
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
   finally {
     // Small host: Chrome's memory grows from read to read and the reader ran out of 512 MB on Giva (30 Nov). A fresh
@@ -284,6 +300,6 @@ http.createServer(async (req, res) => {
   }
   const url = okUrl(j.url); if (!url) return send(res, 400, { ok: false, reason: "bad url" });
   const pc = String(j.postcode || "").replace(/\D/g, "").slice(0, 8);
-  if (j.async) { const id = crypto.randomUUID(), x = { at: Date.now(), done: false }; jobs.set(id, x); runRead(url, pc).then((r) => { x.result = r; x.done = true; }); return send(res, 200, { ok: true, pending: true, job: id }); }
-  send(res, 200, await runRead(url, pc));
+  if (j.async) { const id = crypto.randomUUID(), x = { at: Date.now(), done: false }; jobs.set(id, x); runRead(url, pc, !!j.lite).then((r) => { x.result = r; x.done = true; }); return send(res, 200, { ok: true, pending: true, job: id }); }
+  send(res, 200, await runRead(url, pc, !!j.lite));
 }).listen(PORT, () => console.log("page-reader on", PORT));
