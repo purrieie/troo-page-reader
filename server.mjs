@@ -36,6 +36,11 @@ async function shot(page, w) {
 const TRACKERS = /(google-analytics\.com|googletagmanager\.com|googleadservices\.com|doubleclick\.net|connect\.facebook\.net|facebook\.com\/tr|clarity\.ms|hotjar\.(com|io)|analytics\.tiktok\.com|sc-static\.net|bat\.bing\.com|criteo\.(com|net)|moengage\.com|webengage\.(com|co)|clevertap|netcoresmartech|smartech|luckyorange|mouseflow|segment\.(com|io)|mixpanel\.com|amplitude\.com|nr-data\.net|newrelic\.com|sentry\.io|monorail-edge\.shopifysvc\.com|otlp-http-production\.shopifysvc\.com|s\.pinimg\.com\/ct|snap\.licdn\.com|static\.ads-twitter\.com|mc\.yandex|taboola\.com|outbrain\.com|adroll\.com|wigzo|quantserve|scorecardresearch|cdn\.pdst\.fm|ct\.pinterest\.com|analytics\.google\.com|stats\.g\.doubleclick)/i;
 async function open(ctx, url) {
   const page = await ctx.newPage();
+  // Stay on the product page: a script that moves the page to another site (Giva on Render, 30 Nov: a foreign visitor,
+  // or a confirmed location, is sent to checkout.giva.co, which loads as a browser error page) is cancelled, so the
+  // screens and text are the product page's. Server redirects (giva.co -> www.giva.co) are not affected.
+  await page.addInitScript(() => { try { if (window.top !== window || !window.navigation) return; const host = location.host;
+    navigation.addEventListener("navigate", (e) => { try { if (e.cancelable && !e.hashChange && new URL(e.destination.url).host !== host) e.preventDefault(); } catch { /* keep going */ } }); } catch { /* old browser */ } });
   await page.route("**/*", async (r) => {
     const type = r.request().resourceType();
     if (["media", "websocket"].includes(type) || TRACKERS.test(r.request().url())) return r.abort();
@@ -50,6 +55,8 @@ async function open(ctx, url) {
   });
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 });
   await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
+  // Still moved (a redirect the guard can't cancel)? Load the product page once more.
+  if (new URL(page.url()).host !== new URL(url).host && !new URL(page.url()).host.endsWith(new URL(url).host.replace(/^www\./, ""))) { await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {}); }
   await sleep(1200); await closePopups(page);
   await settle(page);
   return page;
