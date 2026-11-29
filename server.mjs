@@ -236,7 +236,9 @@ const jobs = new Map();
 // One read: phone first, then the desktop screen with whatever time is left (a read without the desktop screen is still
 // a full read). Limit: 175 s on a small host, 80 s otherwise.
 async function runRead(url, pc) {
-  const t0 = Date.now(), LIMIT = LOW_MEM ? 175000 : 80000; await slot();
+  // The clock starts once this read has the browser: time spent waiting behind another read does not count (Giva, 30 Nov:
+  // a read queued behind another had ~40 s left and was cut off, so the audit said "not a product page").
+  const LIMIT = LOW_MEM ? 175000 : 80000; await slot(); const t0 = Date.now();
   try {
     const b = await getBrowser();
     const dk = () => desktopShot(b, url).catch((e) => ({ error: String(e.message || e).slice(0, 160) }));
@@ -250,7 +252,12 @@ async function runRead(url, pc) {
     } else [phone, desktop] = await Promise.race([Promise.all([phoneRead(b, url, pc), dk()]), late(LIMIT)]);
     return { ok: true, ms: Date.now() - t0, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null };
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
-  finally { free(); }
+  finally {
+    // Small host: Chrome's memory grows from read to read and the reader ran out of 512 MB on Giva (30 Nov). A fresh
+    // Chrome per read costs ~2 s and starts every read with the memory free.
+    if (LOW_MEM && browser) { const b = browser; browser = null; await b.close().catch(() => {}); }
+    free();
+  }
 }
 const send = (res, code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) }); res.end(s); };
 http.createServer(async (req, res) => {
