@@ -51,7 +51,7 @@ async function open(ctx, url, lite = false) {
   await page.addInitScript(() => { try { if (window.top !== window || !window.navigation) return; const host = location.host;
     const site = (h) => { const p = String(h).toLowerCase().replace(/^www\./, "").split("."); return p.slice(p.length >= 3 && /^(co|com|net|org|gov|ac)$/.test(p[p.length - 2]) ? -3 : -2).join("."); };
     navigation.addEventListener("navigate", (e) => { try { const to = new URL(e.destination.url).host; if (e.cancelable && !e.hashChange && to !== host && (window.__trooStrict || site(to) !== site(host))) e.preventDefault(); } catch { /* keep going */ } }); } catch { /* old browser */ } });
-  await page.addInitScript(POPWATCH); // coverage R3: pop-ups and permission prompts, recorded before the reader closes them
+  if (!lite) await page.addInitScript(POPWATCH); // coverage R3: pop-ups and permission prompts (a lite read doesn't judge them)
   await page.route("**/*", async (r) => {
     const type = r.request().resourceType();
     if (["media", "websocket"].includes(type) || TRACKERS.test(r.request().url())) return r.abort();
@@ -110,7 +110,10 @@ async function settle(page, quiet = 1500, max = 6000) {
   }, { quiet, max }).catch(() => {});
 }
 
-async function phoneRead(b, url, postcode, lite = false) {
+// deadline: when optional steps stop (Tab walk, postcode, loading more reviews), so a slow read still ends with the page's
+// text and screens instead of nothing (Giva on Render, 30 Nov: even a lite read passed the limit with the new steps).
+async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
+  const tS = Date.now(), timing = {}, mark = (k) => { timing[k] = Math.round((Date.now() - tS) / 1000); }, late = () => Date.now() > deadline;
   const ctx = await b.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true, locale: "en-IN",
     userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1" });
   const steps = lite ? ["lite read: other sites' scripts and frames skipped (this page had run the reader out of memory)"] : [];
@@ -120,7 +123,7 @@ async function phoneRead(b, url, postcode, lite = false) {
     const gate = await page.evaluate(() => `${document.title} ${(document.body && document.body.innerText || "").slice(0, 600)}`).catch(() => "");
     if (/just a moment|attention required|verify you are human|access (blocked|denied)|request blocked|are you a robot|captcha|checking your browser|unusual traffic/i.test(gate) && gate.length < 1200)
       return { ok: false, blocked: true, reason: "The store showed a bot check or block page to the reader." };
-    const m = await page.evaluate(MEASURE, 844); steps.push("measured first screen");
+    mark("opened"); const m = await page.evaluate(MEASURE, 844); steps.push("measured first screen"); mark("measured");
     const dom = await page.evaluate(DOMREAD).catch(() => null);
     const foldShot = await page.screenshot({ type: "jpeg", quality: 60, timeout: 15000 }).then((x) => "data:image/jpeg;base64," + x.toString("base64")).catch(() => null);
     const full = await shot(page, 390).catch(() => null);
@@ -139,14 +142,15 @@ async function phoneRead(b, url, postcode, lite = false) {
     // whether the focus shows, whether it reaches the buy button, and whether it gets stuck.
     // Pop-ups watched until now count; from here on the reader presses and taps things itself.
     await page.evaluate(() => { const P = window.__trooPop; if (P) { P.stopped = true; P.watched_s = Math.round((Date.now() - P.t0) / 1000); } }).catch(() => {});
-    const keyboard = await (async () => { const seen = new Set(); let presses = 0, vis = 0, ind = 0, atcAt = null, same = 0, last = null, stuck = false;
+    mark("screens");
+    const keyboard = lite || late() ? null : await (async () => { const seen = new Set(); let presses = 0, vis = 0, ind = 0, atcAt = null, same = 0, last = null, stuck = false;
       await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }).catch(() => {});
       for (let k = 0; k < 60; k++) { await page.keyboard.press("Tab").catch(() => {}); presses++; const f = await page.evaluate(FOCUSINFO).catch(() => null);
         if (!f) { same = last === "body" ? same + 1 : 0; last = "body"; } else { if (f.key === last && !f.frame) same++; else same = 0; last = f.key; if (!seen.has(f.key)) { seen.add(f.key); if (f.vis) { vis++; if (f.ind) ind++; } } if (f.atc && atcAt == null) atcAt = presses; }
         if (same >= 4) { stuck = true; break; } if (atcAt != null && presses >= atcAt + 3) break; }
       await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); window.scrollTo(0, 0); }).catch(() => {});
       return { presses, focused: seen.size, visible: vis, with_indicator: ind, reached_buy_button_at: atcAt, stuck }; })().catch(() => null);
-    if (keyboard) steps.push(`pressed Tab ${keyboard.presses} times`);
+    if (keyboard) steps.push(`pressed Tab ${keyboard.presses} times`); else steps.push(lite ? "no Tab walk on a lite read" : "skipped the Tab walk (out of time)"); mark("tab");
     // open every collapsed section in the main page (not menus, not links that leave the page)
     const opened = await page.evaluate(() => {
       // Never open site menus or drawers: they cover the page (custom elements like <header-drawer> are not <header>).
@@ -188,8 +192,9 @@ async function phoneRead(b, url, postcode, lite = false) {
     }
     // type the public postcode. Many stores hide the field until a "Check" / "Enter pincode" tap opens a small overlay,
     // so: look for a visible field; if none, tap the delivery-check trigger and look again (overlays allowed).
-    let pin = "none", delivery = null;
-    if (postcode) {
+    mark("sections"); let pin = "none", delivery = null;
+    if (postcode && late()) steps.push("skipped the postcode (out of time)");
+    if (postcode && !late()) {
       const findPin = (overlay) => page.evaluate((overlay) => {
         document.querySelectorAll("[data-troo-pin]").forEach((e) => e.removeAttribute("data-troo-pin"));
         const i = [...document.querySelectorAll("input")].find((e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
@@ -263,11 +268,12 @@ async function phoneRead(b, url, postcode, lite = false) {
     }
     const after = await page.evaluate(() => document.body.innerText).catch(() => "");
     // Scroll down in steps so lazy review widgets load, then read the reviews shown on the page.
+    mark("postcode");
     for (let k = 0; k < 14; k++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(250); }
     await sleep(1500);
     let reviews = await page.evaluate(REVIEWS).catch(() => null);
     // Fewer than 15 shown: press the review widget's "load more" button up to 4 times (only reveals more reviews).
-    for (let k = 0; k < 4 && reviews && reviews.reviews.length && reviews.reviews.length < 15; k++) {
+    for (let k = 0; k < 4 && !late() && reviews && reviews.reviews.length && reviews.reviews.length < 15; k++) {
       const more = page.locator("button,a,[role=button]").filter({ hasText: /^\s*(load|show|see|view|read)\s+more(\s+reviews)?\s*$|^\s*more reviews\s*$|^\s*next\s*(page)?\s*[›»>]?\s*$/i });
       const n = await more.count().catch(() => 0); let hit = null;
       for (let i = 0; i < n && !hit; i++) { const el = more.nth(i); if (await el.evaluate((e) => !!e.closest("[class*='review' i],[id*='review' i]") && !e.closest("header,nav,footer")).catch(() => false) && await el.isVisible().catch(() => false)) hit = el; }
@@ -280,7 +286,7 @@ async function phoneRead(b, url, postcode, lite = false) {
     if (reviews && reviews.reviews.length) steps.push(`read ${reviews.reviews.length} reviews shown on the page`);
     const popups = await page.evaluate(() => window.__trooPop || null).catch(() => null);
     const cta2 = await page.evaluate(CTAMEASURE).catch(() => null); if (cta2) Object.assign(m.ui, cta2); // settled page (coverage C1)
-    return { ok: true, reviews, before: m.before, chrome: m.chrome, fold: m.fold, after, ui: m.ui, facts: m.facts, dom, screens, postcode: pin, delivery, sections_opened: opened, fold_shot: foldShot, shot: full, steps, final_url: page.url(), keyboard, popups };
+    return { ok: true, reviews, before: m.before, chrome: m.chrome, fold: m.fold, after, ui: m.ui, facts: m.facts, dom, screens, postcode: pin, delivery, sections_opened: opened, fold_shot: foldShot, shot: full, steps, final_url: page.url(), keyboard, popups, timing: (mark("done"), timing) };
   } finally { await ctx.close().catch(() => {}); }
 }
 async function desktopShot(b, url) {
@@ -303,9 +309,9 @@ async function runRead(url, pc, lite = false) {
     if (LOW_MEM) {
       // 512 MB: a second (desktop-size) page after the long phone read ran the host out of memory and restarted it
       // (28 Nov, Render free), losing the read. The phone read is what a phone audit needs, so the desktop screen is skipped.
-      phone = await Promise.race([phoneRead(b, url, pc, lite), late(LIMIT - 5000)]);
+      phone = await Promise.race([phoneRead(b, url, pc, lite, t0 + LIMIT - 45000), late(LIMIT - 5000)]);
       desktop = { error: "desktop screen skipped on the small host" };
-    } else [phone, desktop] = await Promise.race([Promise.all([phoneRead(b, url, pc, lite), dk()]), late(LIMIT)]);
+    } else [phone, desktop] = await Promise.race([Promise.all([phoneRead(b, url, pc, lite, t0 + LIMIT - 30000), dk()]), late(LIMIT)]);
     return { ok: true, ms: Date.now() - t0, lite, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null };
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
   finally {
