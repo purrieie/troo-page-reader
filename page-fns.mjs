@@ -37,6 +37,43 @@ export const MEASURE = (foldH) => {
     .map((e) => [e, boxOf(e)]).filter(([, r]) => r && r.right > 0 && r.left < innerWidth).sort((a, b) => a[1].top - b[1].top);
   const atc = atcs[0] && atcs[0][0]; const ar = atcs[0] ? atcs[0][1] : null;
   const price = /(₹|rs\.?\s?\d|\$\s?\d|€\s?\d|£\s?\d|mrp)/i.test(fold.join(" "));
+  // Coverage C1 (30 Nov): the buy button against what's behind it (non-text contrast, WCAG 3:1), and its text.
+  const ratioOf = (a, b) => { const L1 = lum(a), L2 = lum(b); return (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05); };
+  let ctaContrast = null, ctaTextContrast = null;
+  // The primary button is the most prominent buy button on the first row of them (Giva: an outlined "Buy Now" sits
+  // left of the filled "Add To Cart"; the filled one is primary).
+  // A button's fill: its own colour, or an inner layer or ::before that covers most of it (Giva paints a transparent
+  // button through an inner element).
+  // Layers in the order a shopper sees them: an inner layer covering most of the button (it sits on top), then the
+  // button's own colour, then its gradient (Giva: "Add To Cart" is a pink gradient; "Buy Now" has a white inner layer
+  // over the gradient, so it reads as an outlined button), then a ::before layer.
+  const gradOf = (bgi) => { const cs = String(bgi || "").match(/rgba?\([^)]+\)/g); if (!cs) return null; const v = cs.map(rgb).filter((c) => c && c.a > 0.9); if (!v.length) return null;
+    return { r: v.reduce((t, c) => t + c.r, 0) / v.length, g: v.reduce((t, c) => t + c.g, 0) / v.length, b: v.reduce((t, c) => t + c.b, 0) / v.length, a: 1 }; };
+  const fillColor = (e) => { const r = e.getBoundingClientRect(), area = Math.max(1, r.width * r.height);
+    for (const k of e.querySelectorAll("*")) { const ks = getComputedStyle(k), c = rgb(ks.backgroundColor), q = k.getBoundingClientRect(); if (q.width * q.height < area * 0.85) continue; if (c && c.a > 0.9) return c; const g = gradOf(ks.backgroundImage); if (g) return g; }
+    const s = getComputedStyle(e), own = rgb(s.backgroundColor); if (own && own.a > 0.9) return own; const g = gradOf(s.backgroundImage); if (g) return g;
+    for (const ps of ["::before", "::after"]) { const c = rgb(getComputedStyle(e, ps).backgroundColor); if (c && c.a > 0.9) return c; } return null; };
+  const fillOf = (e) => { const f = fillColor(e), behind = e.parentElement ? bgOf(e.parentElement) : null; return f && behind ? ratioOf(f, behind) : 1; };
+  const row = atcs.filter(([, r]) => ar && Math.abs(r.top - ar.top) < 24).map(([e]) => e);
+  const pcta = row.length > 1 ? row.slice().sort((a, b) => fillOf(b) - fillOf(a))[0] : atc;
+  if (pcta) { const atc = pcta, s = getComputedStyle(atc), own = fillColor(atc), behind = atc.parentElement ? bgOf(atc.parentElement) : { r: 255, g: 255, b: 255, a: 1 }, border = parseFloat(s.borderTopWidth) >= 1 ? rgb(s.borderTopColor) : null;
+    if (behind) { const c = []; if (own && own.a > 0.9) c.push(ratioOf(own, behind)); if (border && border.a > 0.5) c.push(ratioOf(border, behind)); if (c.length) ctaContrast = Math.round(Math.max(...c) * 10) / 10;
+      const fg = rgb(s.color), base = own && own.a > 0.9 ? own : behind; if (fg && base) ctaTextContrast = Math.round(ratioOf(fg, base) * 10) / 10; } }
+  // Coverage C1: buttons and block links (not links inside running text) closer than 8px to each other, top two screens.
+  const tb = taps.filter((e) => getComputedStyle(e).display !== "inline").map((e) => [e, e.getBoundingClientRect()]).filter(([, r]) => r.width > 0 && r.height > 0 && r.top < foldH * 2).slice(0, 250);
+  let tight = 0; const tightEx = [];
+  for (let i = 0; i < tb.length; i++) for (let k = i + 1; k < tb.length; k++) { const [a, ra] = tb[i], [b, rb] = tb[k]; if (a.contains(b) || b.contains(a)) continue;
+    const dx = Math.max(0, Math.max(ra.left, rb.left) - Math.min(ra.right, rb.right)), dy = Math.max(0, Math.max(ra.top, rb.top) - Math.min(ra.bottom, rb.bottom)); if (dx === 0 && dy === 0) continue;
+    const gap = dx === 0 ? dy : dy === 0 ? dx : Math.hypot(dx, dy);
+    // Big targets stacked closely (accordion rows, full-width buttons) aren't a mis-tap risk: a pair counts only when one
+    // of the two is under 44px across the gap.
+    const across = dx === 0 ? Math.min(ra.height, rb.height) : Math.min(ra.width, rb.width);
+    if (gap < 8 && across < 44) { tight++; if (tightEx.length < 4) tightEx.push(`${(a.innerText || a.getAttribute("aria-label") || a.tagName).trim().slice(0, 24)} / ${(b.innerText || b.getAttribute("aria-label") || b.tagName).trim().slice(0, 24)} (${Math.round(gap)}px)`); } }
+  // Coverage R4a: icon-only buttons and links with no name a screen reader can read.
+  const iconBtns = [...document.querySelectorAll("button,a[href],[role=button]")].filter((e) => vis(e) && !(e.innerText || "").trim() && e.querySelector("svg,img,i,span"));
+  const unnamed = iconBtns.filter((e) => !(e.getAttribute("aria-label") || "").trim() && !e.getAttribute("aria-labelledby") && !(e.getAttribute("title") || "").trim() && ![...e.querySelectorAll("img")].some((i) => (i.getAttribute("alt") || "").trim()) && ![...e.querySelectorAll("svg title")].some((t) => t.textContent.trim()));
+  // Coverage R4a: a country or currency switcher, and where it sits.
+  const loc = document.querySelector('form[action*="localization"],select[name*="country" i],select[name*="currency" i],[aria-label*="country" i],[aria-label*="currency" i],[class*="country-selector" i],[class*="currency-selector" i],[class*="country-picker" i],[class*="localization" i]');
   // Site-wide header, menu and footer text, so "is it on the page?" searches can leave it out.
   const CH = 'header,nav,footer,[role=navigation],[role=contentinfo],[class*="footer" i],[id*="footer" i],[class*="megamenu" i],[class*="mega-menu" i],[class*="drawer" i],[class*="mobile-menu" i],[class*="menu-drawer" i],[id*="menu" i],[aria-label*="menu" i]';
   const chH1 = document.querySelector("h1");
@@ -47,7 +84,10 @@ export const MEASURE = (foldH) => {
       tap_targets: taps.length, small_tap_targets: smallTaps.length, small_tap_examples: smallTaps.slice(0, 5).map((e) => (e.innerText || e.getAttribute("aria-label") || e.tagName).trim().slice(0, 40)),
       cta_found: !!atc, cta_text: atc ? (atc.innerText || atc.value || "").trim().slice(0, 40) : null, cta_above_fold: ar ? ar.top < foldH && ar.bottom > 0 : null, cta_height_px: ar ? Math.round(ar.height) : null,
       price_above_fold: price, page_height_px: document.documentElement.scrollHeight, sideways_scroll: document.documentElement.scrollWidth > innerWidth + 4,
-      images_above_fold: [...document.images].filter((i) => { const r = i.getBoundingClientRect(); return vis(i) && r.top < foldH && r.width > 120; }).length },
+      images_above_fold: [...document.images].filter((i) => { const r = i.getBoundingClientRect(); return vis(i) && r.top < foldH && r.width > 120; }).length,
+      cta_contrast: ctaContrast, cta_text_contrast: ctaTextContrast, cta_measured: pcta ? (pcta.innerText || pcta.value || "").trim().slice(0, 40) : null, cta_row: row.length, tap_pairs_checked: tb.length, tight_tap_pairs: tight, tight_tap_examples: tightEx,
+      icon_buttons: iconBtns.length, icon_buttons_unnamed: unnamed.length, icon_unnamed_examples: unnamed.slice(0, 4).map((e) => (typeof e.className === "string" ? e.className : "").trim().split(/\s+/)[0] || e.tagName.toLowerCase()),
+      region_switcher: loc ? (loc.closest("header") ? "header" : loc.closest("footer") ? "footer" : "page") : null },
     facts: (() => {
       // Snapshot facts read by code (TrooGrowth Phase 1 spec, section 4): what is on the page, including icon-only buttons
       // that a model reading a screenshot can miss. "where" is first screen or below.
@@ -143,4 +183,55 @@ export const REVIEWS = () => {
   let total = (document.body.innerText.match(/([\d,]+)\s*(verified )?(reviews|ratings)\b/i) || [])[1];
   if (!total) for (const e of document.querySelectorAll("[class*='review' i],[class*='rating' i]")) { if (e.closest("header,nav,footer")) continue; const m = txt(e).match(/^\(?([\d,]{1,9})\)?$/); if (m) { total = m[1]; break; } }
   return { reviews: out, total: total ? Number(total.replace(/,/g, "")) || null : null };
+};
+
+// Coverage R4a (30 Nov): what the Tab key reached and whether the focus shows. Run once per Tab press.
+export const FOCUSINFO = () => { let e = document.activeElement; if (!e || e === document.body || e === document.documentElement) return null;
+  // Follow focus into components (shadow DOM); a frame is reported as such (Tab moves inside it, the outer element stays).
+  for (let k = 0; k < 5 && e.shadowRoot && e.shadowRoot.activeElement; k++) e = e.shadowRoot.activeElement;
+  if (e.tagName === "IFRAME") return { key: "IFRAME|" + (e.src || "").slice(0, 60), vis: true, ind: true, atc: false, frame: true };
+  const r = e.getBoundingClientRect(), s = getComputedStyle(e), t = (e.innerText || e.value || e.getAttribute("aria-label") || "").trim();
+  const ind = (s.outlineStyle !== "none" && (parseFloat(s.outlineWidth) || 0) > 0) || (s.boxShadow && s.boxShadow !== "none");
+  // Each element gets its own number the first time it has focus: carousel slides share a label and a spot (Giva's 6
+  // gallery buttons), so only a repeat of the same element means the focus is stuck.
+  if (!e.dataset.trooTab) e.dataset.trooTab = String((window.__trooTabN = (window.__trooTabN || 0) + 1));
+  return { key: `${e.dataset.trooTab}|${e.tagName}|${t.slice(0, 30)}`, vis: r.width > 0 && r.height > 0, ind: !!ind, atc: /add to (cart|bag|basket)|buy (it )?now/i.test(t) }; };
+// Coverage R3 (30 Nov): installed before the page loads. Records pop-ups that cover 30%+ of the screen (when, how big,
+// what they say), notification-permission requests and back-button traps, before the reader closes anything. Cheap: it
+// looks at three points on the screen every 0.7 s instead of scanning the whole page.
+export const POPWATCH = () => { try { if (window.top !== window) return; const t0 = Date.now(), P = (window.__trooPop = { overlays: [], notif: [], traps: 0, t0 }), sec = () => Math.round((Date.now() - t0) / 1000);
+  try { if (window.Notification && Notification.requestPermission) { const o = Notification.requestPermission.bind(Notification); Notification.requestPermission = function () { P.notif.push(sec()); return o.apply(Notification, arguments); }; } } catch (e) {}
+  try { if (window.PushManager && PushManager.prototype.subscribe) { const o = PushManager.prototype.subscribe; PushManager.prototype.subscribe = function () { P.notif.push(sec()); return o.apply(this, arguments); }; } } catch (e) {}
+  try { const ps = history.pushState.bind(history); history.pushState = function (st, ti, u) { try { if (sec() < 15 && (!u || new URL(u, location.href).href.split("#")[0] === location.href.split("#")[0])) P.traps++; } catch (e) {} return ps(st, ti, u); }; } catch (e) {}
+  const seen = new WeakSet();
+  // The reader sets P.stopped before it taps or presses anything, so overlays it opens itself aren't counted.
+  const look = () => { if (P.stopped) return; try { const vw = innerWidth, vh = innerHeight; for (const [x, y] of [[vw / 2, vh / 2], [vw / 2, vh * 0.3], [vw / 2, vh * 0.75]]) { let e = document.elementFromPoint(x, y);
+    for (; e && e !== document.body && e !== document.documentElement; e = e.parentElement) { const s = getComputedStyle(e); if (s.position !== "fixed" && !e.matches("[role=dialog],[aria-modal=true],dialog[open]")) continue;
+      const r = e.getBoundingClientRect(), cov = (Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0))) / (vw * vh); if (cov < 0.3 || seen.has(e)) break;
+      seen.add(e); if (P.overlays.length < 10) P.overlays.push({ s: sec(), cover: Math.round(cov * 100), text: (e.innerText || "").replace(/\s+/g, " ").trim().slice(0, 160), lock: getComputedStyle(document.body).overflow === "hidden" || getComputedStyle(document.documentElement).overflow === "hidden" }); break; } } } catch (e) {} };
+  const iv = setInterval(look, 700); setTimeout(() => clearInterval(iv), 240000); } catch (e) {} };
+
+// Coverage C1 (30 Nov): the buy button's contrast measured again at the end of the read, once the page has settled
+// (Giva's button is pale while it loads: 2.8:1 at first, 4.9:1 when ready). Self-contained, like MEASURE.
+export const CTAMEASURE = () => {
+  const rgb = (c) => { const m = String(c || "").match(/rgba?\(([^)]+)\)/); if (!m) return null; const p = m[1].split(",").map((x) => parseFloat(x)); return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 }; };
+  const lum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); }; return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b); };
+  const ratioOf = (a, b) => { const L1 = lum(a), L2 = lum(b); return (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05); };
+  const bgOf = (e) => { for (let x = e; x; x = x.parentElement) { const s = getComputedStyle(x); if (s.backgroundImage && s.backgroundImage !== "none") return null; const c = rgb(s.backgroundColor); if (c && c.a > 0.9) return c; } return { r: 255, g: 255, b: 255, a: 1 }; };
+  const gradOf = (bgi) => { const cs = String(bgi || "").match(/rgba?\([^)]+\)/g); if (!cs) return null; const v = cs.map(rgb).filter((c) => c && c.a > 0.9); if (!v.length) return null; return { r: v.reduce((t, c) => t + c.r, 0) / v.length, g: v.reduce((t, c) => t + c.g, 0) / v.length, b: v.reduce((t, c) => t + c.b, 0) / v.length, a: 1 }; };
+  const fillColor = (e) => { const r = e.getBoundingClientRect(), area = Math.max(1, r.width * r.height);
+    for (const k of e.querySelectorAll("*")) { const ks = getComputedStyle(k), c = rgb(ks.backgroundColor), q = k.getBoundingClientRect(); if (q.width * q.height < area * 0.85) continue; if (c && c.a > 0.9) return c; const g = gradOf(ks.backgroundImage); if (g) return g; }
+    const s = getComputedStyle(e), own = rgb(s.backgroundColor); if (own && own.a > 0.9) return own; const g = gradOf(s.backgroundImage); if (g) return g;
+    for (const ps of ["::before", "::after"]) { const c = rgb(getComputedStyle(e, ps).backgroundColor); if (c && c.a > 0.9) return c; } return null; };
+  const atcs = [...document.querySelectorAll("button,input[type=submit],a,[role=button]")].filter((e) => /add to (cart|bag|basket)|buy (it )?now|order now/i.test((e.innerText || e.value || e.getAttribute("aria-label") || "").trim()) && !e.closest('[aria-hidden="true"],[inert]') && getComputedStyle(e).visibility !== "hidden" && !e.disabled && e.getAttribute("aria-disabled") !== "true")
+    .map((e) => [e, e.getBoundingClientRect()]).filter(([, r]) => r.width > 0 && r.height > 0 && r.right > 0 && r.left < innerWidth).sort((a, b) => (a[1].top + scrollY) - (b[1].top + scrollY));
+  if (!atcs.length) return null;
+  // Primary = the largest buy buttons (product cards' "Add to Cart" are smaller than the buy box's), then the most filled.
+  const areaOf = (r) => r.width * r.height, big = Math.max(...atcs.map(([, r]) => areaOf(r))), row = atcs.filter(([, r]) => areaOf(r) >= big * 0.8).map(([e]) => e);
+  const fillOf = (e) => { const f = fillColor(e), b = e.parentElement ? bgOf(e.parentElement) : null; return f && b ? ratioOf(f, b) : 1; };
+  const atc = row.length > 1 ? row.slice().sort((a, b) => fillOf(b) - fillOf(a))[0] : row[0], s = getComputedStyle(atc), own = fillColor(atc), behind = atc.parentElement ? bgOf(atc.parentElement) : { r: 255, g: 255, b: 255, a: 1 }, border = parseFloat(s.borderTopWidth) >= 1 ? rgb(s.borderTopColor) : null;
+  if (!behind) return null;
+  const c = []; if (own) c.push(ratioOf(own, behind)); if (border && border.a > 0.5) c.push(ratioOf(border, behind)); if (!c.length) return null;
+  const fg = rgb(s.color), base = own || behind;
+  return { cta_contrast: Math.round(Math.max(...c) * 10) / 10, cta_text_contrast: fg && base ? Math.round(ratioOf(fg, base) * 10) / 10 : null, cta_measured: (atc.innerText || atc.value || "").trim().slice(0, 40), cta_row: row.length };
 };

@@ -23,7 +23,7 @@ function okUrl(u) {
     return x.href; } catch { return null; }
 }
 
-import { MEASURE, DOMREAD, STICKY, REVIEWS } from "./page-fns.mjs";
+import { MEASURE, DOMREAD, STICKY, REVIEWS, FOCUSINFO, POPWATCH, CTAMEASURE } from "./page-fns.mjs";
 async function closePopups(page) {
   await page.keyboard.press("Escape").catch(() => {});
   await page.evaluate(() => { for (const e of document.querySelectorAll('[aria-label*="close" i],[class*="close" i][role=button],button[class*="close" i],.klaviyo-close-form,.needsclick button[aria-label]')) { const r = e.getBoundingClientRect(); const d = e.closest('[role=dialog],[aria-modal=true],[class*="popup" i],[class*="modal" i]'); if (d && r.width > 0) try { e.click(); } catch {} } }).catch(() => {});
@@ -45,8 +45,13 @@ async function open(ctx, url, lite = false) {
   // Stay on the product page: a script that moves the page to another site (Giva on Render, 30 Nov: a foreign visitor,
   // or a confirmed location, is sent to checkout.giva.co, which loads as a browser error page) is cancelled, so the
   // screens and text are the product page's. Server redirects (giva.co -> www.giva.co) are not affected.
+  // Moves within the same site are allowed (Giva, 30 Nov: www.giva.co hands over to checkout.giva.co, its real phone page;
+  // cancelling that left the reader on an older page with a paler buy button). After a move that ended on a browser error
+  // page, the retry is strict (window.__trooStrict): no move to another host at all.
   await page.addInitScript(() => { try { if (window.top !== window || !window.navigation) return; const host = location.host;
-    navigation.addEventListener("navigate", (e) => { try { if (e.cancelable && !e.hashChange && new URL(e.destination.url).host !== host) e.preventDefault(); } catch { /* keep going */ } }); } catch { /* old browser */ } });
+    const site = (h) => { const p = String(h).toLowerCase().replace(/^www\./, "").split("."); return p.slice(p.length >= 3 && /^(co|com|net|org|gov|ac)$/.test(p[p.length - 2]) ? -3 : -2).join("."); };
+    navigation.addEventListener("navigate", (e) => { try { const to = new URL(e.destination.url).host; if (e.cancelable && !e.hashChange && to !== host && (window.__trooStrict || site(to) !== site(host))) e.preventDefault(); } catch { /* keep going */ } }); } catch { /* old browser */ } });
+  await page.addInitScript(POPWATCH); // coverage R3: pop-ups and permission prompts, recorded before the reader closes them
   await page.route("**/*", async (r) => {
     const type = r.request().resourceType();
     if (["media", "websocket"].includes(type) || TRACKERS.test(r.request().url())) return r.abort();
@@ -71,8 +76,19 @@ async function open(ctx, url, lite = false) {
   });
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 });
   await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
-  // Still moved (a redirect the guard can't cancel)? Load the product page once more.
-  if (new URL(page.url()).host !== new URL(url).host && !new URL(page.url()).host.endsWith(new URL(url).host.replace(/^www\./, ""))) { await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {}); }
+  // A same-site hop can come a few seconds after load (Giva → checkout.giva.co, a "replace" navigation). Wait until the
+  // address stays put for 2.5 s (up to 3 hops), so nothing is measured mid-hop ("Execution context was destroyed").
+  for (let k = 0; k < 3; k++) { const u1 = page.url(); await sleep(2500); if (page.url() === u1) break;
+    await page.waitForLoadState("domcontentloaded", { timeout: 20000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {}); }
+  // Landed on a browser error page (Render, 30 Nov: Giva's hop to checkout.giva.co showed "blocked"), or moved to another
+  // site anyway: load the product page once more, strictly staying on its own address.
+  const errPage = await page.evaluate(() => !!document.querySelector(".neterror,#main-frame-error") || /\bERR_[A-Z_]{4,}\b/.test(((document.body && document.body.innerText) || "").slice(0, 600))).catch(() => false);
+  const siteOf2 = (h) => { const p = String(h).toLowerCase().replace(/^www\./, "").split("."); return p.slice(p.length >= 3 && /^(co|com|net|org|gov|ac)$/.test(p[p.length - 2]) ? -3 : -2).join("."); };
+  if (errPage || siteOf2(new URL(page.url()).host) !== siteOf2(new URL(url).host)) {
+    await page.addInitScript(() => { window.__trooStrict = true; });
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 }).catch(() => {}); await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
+    page.__strictRetry = true;
+  }
   await sleep(1200); await closePopups(page);
   await settle(page);
   return page;
@@ -116,6 +132,18 @@ async function phoneRead(b, url, postcode, lite = false) {
     await page.evaluate(() => window.scrollTo(0, Math.min(2200, document.documentElement.scrollHeight / 2))); await sleep(700);
     m.ui.sticky_cta = await page.evaluate(STICKY).catch(() => null);
     await page.evaluate(() => window.scrollTo(0, 0));
+    // Coverage R4a (30 Nov): press Tab up to 60 times (key presses only, nothing typed) and record what gets focus,
+    // whether the focus shows, whether it reaches the buy button, and whether it gets stuck.
+    // Pop-ups watched until now count; from here on the reader presses and taps things itself.
+    await page.evaluate(() => { const P = window.__trooPop; if (P) { P.stopped = true; P.watched_s = Math.round((Date.now() - P.t0) / 1000); } }).catch(() => {});
+    const keyboard = await (async () => { const seen = new Set(); let presses = 0, vis = 0, ind = 0, atcAt = null, same = 0, last = null, stuck = false;
+      await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }).catch(() => {});
+      for (let k = 0; k < 60; k++) { await page.keyboard.press("Tab").catch(() => {}); presses++; const f = await page.evaluate(FOCUSINFO).catch(() => null);
+        if (!f) { same = last === "body" ? same + 1 : 0; last = "body"; } else { if (f.key === last && !f.frame) same++; else same = 0; last = f.key; if (!seen.has(f.key)) { seen.add(f.key); if (f.vis) { vis++; if (f.ind) ind++; } } if (f.atc && atcAt == null) atcAt = presses; }
+        if (same >= 4) { stuck = true; break; } if (atcAt != null && presses >= atcAt + 3) break; }
+      await page.evaluate(() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); window.scrollTo(0, 0); }).catch(() => {});
+      return { presses, focused: seen.size, visible: vis, with_indicator: ind, reached_buy_button_at: atcAt, stuck }; })().catch(() => null);
+    if (keyboard) steps.push(`pressed Tab ${keyboard.presses} times`);
     // open every collapsed section in the main page (not menus, not links that leave the page)
     const opened = await page.evaluate(() => {
       // Never open site menus or drawers: they cover the page (custom elements like <header-drawer> are not <header>).
@@ -247,7 +275,9 @@ async function phoneRead(b, url, postcode, lite = false) {
       reviews = again;
     }
     if (reviews && reviews.reviews.length) steps.push(`read ${reviews.reviews.length} reviews shown on the page`);
-    return { ok: true, reviews, before: m.before, chrome: m.chrome, fold: m.fold, after, ui: m.ui, facts: m.facts, dom, screens, postcode: pin, delivery, sections_opened: opened, fold_shot: foldShot, shot: full, steps, final_url: page.url() };
+    const popups = await page.evaluate(() => window.__trooPop || null).catch(() => null);
+    const cta2 = await page.evaluate(CTAMEASURE).catch(() => null); if (cta2) Object.assign(m.ui, cta2); // settled page (coverage C1)
+    return { ok: true, reviews, before: m.before, chrome: m.chrome, fold: m.fold, after, ui: m.ui, facts: m.facts, dom, screens, postcode: pin, delivery, sections_opened: opened, fold_shot: foldShot, shot: full, steps, final_url: page.url(), keyboard, popups };
   } finally { await ctx.close().catch(() => {}); }
 }
 async function desktopShot(b, url) {
@@ -282,6 +312,23 @@ async function runRead(url, pc, lite = false) {
     free();
   }
 }
+// Coverage P4 (30 Nov): the desktop first screen as its own small job, after the phone read (the 512 MB host can't hold
+// both in one read). A fresh Chrome, lite on the small host, one screenshot and the buy-box measures. The second read uses
+// it as its other-device check.
+async function runDesk(url) {
+  const LIMIT = LOW_MEM ? 90000 : 60000; await slot(); const t0 = Date.now();
+  try {
+    const b = await getBrowser(), ctx = await b.newContext({ viewport: { width: 1366, height: 900 }, deviceScaleFactor: 1, locale: "en-IN" });
+    try {
+      const d = await Promise.race([(async () => { const page = await open(ctx, url, LOW_MEM); const m = await page.evaluate(MEASURE, 900).catch(() => null);
+        const first = await page.screenshot({ type: "jpeg", quality: 70, timeout: 15000 }).then((x) => "data:image/jpeg;base64," + x.toString("base64")).catch(() => null);
+        return { first, full: first, w: 1366, h: 900, ui: m ? { cta_found: m.ui.cta_found, cta_above_fold: m.ui.cta_above_fold, price_above_fold: m.ui.price_above_fold, images_above_fold: m.ui.images_above_fold } : null, final_url: page.url(), lite: LOW_MEM }; })(),
+        sleep(LIMIT).then(() => { throw new Error("took too long"); })]);
+      return d.first ? { ok: true, ms: Date.now() - t0, desktop: d } : { ok: false, reason: "no desktop screenshot", ms: Date.now() - t0 };
+    } finally { await ctx.close().catch(() => {}); }
+  } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
+  finally { if (LOW_MEM && browser) { const bb = browser; browser = null; await bb.close().catch(() => {}); } free(); }
+}
 const send = (res, code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) }); res.end(s); };
 http.createServer(async (req, res) => {
   if (req.method === "GET") return send(res, 200, { ok: true, service: "page-reader", busy: running, waiting: queue.length, up_s: Math.round(process.uptime()), jobs: jobs.size, low_mem: LOW_MEM });
@@ -300,6 +347,7 @@ http.createServer(async (req, res) => {
   }
   const url = okUrl(j.url); if (!url) return send(res, 400, { ok: false, reason: "bad url" });
   const pc = String(j.postcode || "").replace(/\D/g, "").slice(0, 8);
-  if (j.async) { const id = crypto.randomUUID(), x = { at: Date.now(), done: false }; jobs.set(id, x); runRead(url, pc, !!j.lite).then((r) => { x.result = r; x.done = true; }); return send(res, 200, { ok: true, pending: true, job: id }); }
+  if (j.async) { const id = crypto.randomUUID(), x = { at: Date.now(), done: false }; jobs.set(id, x); (j.desktop_only ? runDesk(url) : runRead(url, pc, !!j.lite)).then((r) => { x.result = r; x.done = true; }); return send(res, 200, { ok: true, pending: true, job: id }); }
+  if (j.desktop_only) return send(res, 200, await runDesk(url));
   send(res, 200, await runRead(url, pc, !!j.lite));
 }).listen(PORT, () => console.log("page-reader on", PORT));
