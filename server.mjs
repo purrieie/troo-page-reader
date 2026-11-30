@@ -74,7 +74,10 @@ async function open(ctx, url, lite = false) {
     }
     return r.continue();
   });
-  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 35000 });
+  // Wait for the page that ends up loaded, not only the first one: Giva hands over to checkout.giva.co before its first
+  // page finishes, and on the slow host "wait for the first page" never ended (goto timed out at 35 s, 30 Nov).
+  await page.goto(url, { waitUntil: "commit", timeout: 35000 });
+  await page.waitForLoadState("domcontentloaded", { timeout: 35000 }).catch(() => {});
   await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
   // A same-site hop can come a few seconds after load (Giva → checkout.giva.co, a "replace" navigation). Wait until the
   // address stays put for 2.5 s (up to 3 hops), so nothing is measured mid-hop ("Execution context was destroyed").
