@@ -13,8 +13,18 @@ let browser = null, running = 0; const queue = [];
 const getBrowser = async () => (browser && browser.isConnected() ? browser : (browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", ...(LOW_MEM ? ["--no-zygote", "--renderer-process-limit=2", "--js-flags=--max-old-space-size=256",
   // 512 MB: embedded widgets (chat, reviews, payment frames) each got their own Chrome process; share one (Giva, 30 Nov)
   "--disable-site-isolation-trials", "--disable-features=site-per-process,IsolateOrigins,TranslateUI,OptimizationHints,MediaRouter", "--disable-extensions", "--mute-audio"] : [])] })));
-const slot = () => new Promise((res) => { if (running < (LOW_MEM ? 1 : 2)) { running++; res(); } else queue.push(res); });
-const free = () => { const n = queue.shift(); if (n) n(); else running--; };
+// Phone reads go before desktop screens (pri 1 vs 0): an audit waits on its phone read, the desktop screen is an extra.
+let heldAt = 0; // when the browser slot was last handed out
+const slot = (pri = 1) => new Promise((res) => { if (running < (LOW_MEM ? 1 : 2)) { running++; heldAt = Date.now(); res(); } else queue.push({ res, pri }); });
+const free = () => { if (!queue.length) { running--; heldAt = 0; return; } let k = 0; for (let i = 1; i < queue.length; i++) if (queue[i].pri > queue[k].pri) k = i; heldAt = Date.now(); queue.splice(k, 1)[0].res(); };
+// Chrome can hang while starting or closing, outside a read's own time limit; then the slot is never freed and every
+// later read waits forever (30 Nov: 12 jobs queued, nothing finished for 12 minutes). Close is time-boxed, and if one
+// read holds the slot far past its limit the process exits and the host restarts it (queued backends retry).
+const closeSoon = (b) => Promise.race([b.close().catch(() => {}), new Promise((r) => setTimeout(r, 8000))]);
+setInterval(() => { if (running > 0 && heldAt && Date.now() - heldAt > 300000) { console.log("page-reader: a read held the browser for 5 minutes, restarting"); process.exit(1); } }, 15000).unref();
+// A queued read whose audit stopped asking (the tab gave up, 30 Nov: 4 dead reads held up the queue for 8 minutes) is
+// dropped when its turn comes. Backends ask for a pending read at least once a minute.
+const gone = (x, ms = 150000) => !!x && Date.now() - (x.asked || x.at) > ms; // desktop screens: 5 min (asked only by the report)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function okUrl(u) {
@@ -305,11 +315,12 @@ async function desktopShot(b, url) {
 const jobs = new Map();
 // One read: phone first, then the desktop screen with whatever time is left (a read without the desktop screen is still
 // a full read). Limit: 175 s on a small host, 80 s otherwise.
-async function runRead(url, pc, lite = false) {
+async function runRead(url, pc, lite = false, x = null) {
   // The clock starts once this read has the browser: time spent waiting behind another read does not count (Giva, 30 Nov:
   // a read queued behind another had ~40 s left and was cut off, so the audit said "not a product page").
-  const LIMIT = LOW_MEM ? 175000 : 80000; await slot(); const t0 = Date.now();
+  const LIMIT = LOW_MEM ? 175000 : 80000; await slot(1); const t0 = Date.now();
   try {
+    if (gone(x)) return { ok: false, skipped: true, reason: "skipped: nobody was waiting for this read any more", ms: 0 };
     const b = await getBrowser();
     const dk = () => desktopShot(b, url).catch((e) => ({ error: String(e.message || e).slice(0, 160) }));
     const late = (ms) => sleep(Math.max(0, ms)).then(() => { throw new Error("took too long"); });
@@ -325,16 +336,17 @@ async function runRead(url, pc, lite = false) {
   finally {
     // Small host: Chrome's memory grows from read to read and the reader ran out of 512 MB on Giva (30 Nov). A fresh
     // Chrome per read costs ~2 s and starts every read with the memory free.
-    if (LOW_MEM && browser) { const b = browser; browser = null; await b.close().catch(() => {}); }
+    if (LOW_MEM && browser) { const b = browser; browser = null; await closeSoon(b); }
     free();
   }
 }
 // Coverage P4 (30 Nov): the desktop first screen as its own small job, after the phone read (the 512 MB host can't hold
 // both in one read). A fresh Chrome, lite on the small host, one screenshot and the buy-box measures. The second read uses
 // it as its other-device check.
-async function runDesk(url) {
-  const LIMIT = LOW_MEM ? 90000 : 60000; await slot(); const t0 = Date.now();
+async function runDesk(url, x = null) {
+  const LIMIT = LOW_MEM ? 90000 : 60000; await slot(0); const t0 = Date.now();
   try {
+    if (gone(x, 300000)) return { ok: false, skipped: true, reason: "skipped: nobody was waiting for this read any more", ms: 0 };
     const b = await getBrowser(), ctx = await b.newContext({ viewport: { width: 1366, height: 900 }, deviceScaleFactor: 1, locale: "en-IN" });
     try {
       const d = await Promise.race([(async () => { const page = await open(ctx, url, LOW_MEM); const m = await page.evaluate(MEASURE, 900).catch(() => null);
@@ -344,11 +356,11 @@ async function runDesk(url) {
       return d.first ? { ok: true, ms: Date.now() - t0, desktop: d } : { ok: false, reason: "no desktop screenshot", ms: Date.now() - t0 };
     } finally { await ctx.close().catch(() => {}); }
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
-  finally { if (LOW_MEM && browser) { const bb = browser; browser = null; await bb.close().catch(() => {}); } free(); }
+  finally { if (LOW_MEM && browser) { const bb = browser; browser = null; await closeSoon(bb); } free(); }
 }
 const send = (res, code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) }); res.end(s); };
 http.createServer(async (req, res) => {
-  if (req.method === "GET") return send(res, 200, { ok: true, service: "page-reader", busy: running, waiting: queue.length, up_s: Math.round(process.uptime()), jobs: jobs.size, low_mem: LOW_MEM });
+  if (req.method === "GET") return send(res, 200, { ok: true, service: "page-reader", busy: running, waiting: queue.length, waiting_phone: queue.filter((q) => q.pri > 0).length, up_s: Math.round(process.uptime()), jobs: jobs.size, low_mem: LOW_MEM });
   if (req.method !== "POST" || !req.url.startsWith("/audit")) return send(res, 404, { ok: false });
   if (!KEY || req.headers["x-troo-key"] !== KEY) return send(res, 401, { ok: false, reason: "bad key" });
   let body = ""; for await (const c of req) { body += c; if (body.length > 10000) return send(res, 413, { ok: false }); }
@@ -359,12 +371,13 @@ http.createServer(async (req, res) => {
   for (const [id, x] of jobs) if (Date.now() - x.at > 15 * 60000) jobs.delete(id);
   if (req.url.startsWith("/audit/result")) {
     const x = jobs.get(String(j.job || "")); if (!x) return send(res, 200, { ok: false, reason: "unknown or expired read" });
+    x.asked = Date.now();
     if (!x.done) return send(res, 200, { ok: true, pending: true, waited: Math.round((Date.now() - x.at) / 1000) });
     jobs.delete(String(j.job)); return send(res, 200, x.result);
   }
   const url = okUrl(j.url); if (!url) return send(res, 400, { ok: false, reason: "bad url" });
   const pc = String(j.postcode || "").replace(/\D/g, "").slice(0, 8);
-  if (j.async) { const id = crypto.randomUUID(), x = { at: Date.now(), done: false }; jobs.set(id, x); (j.desktop_only ? runDesk(url) : runRead(url, pc, !!j.lite)).then((r) => { x.result = r; x.done = true; }); return send(res, 200, { ok: true, pending: true, job: id }); }
+  if (j.async) { const id = crypto.randomUUID(), x = { at: Date.now(), asked: Date.now(), done: false }; jobs.set(id, x); (j.desktop_only ? runDesk(url, x) : runRead(url, pc, !!j.lite, x)).then((r) => { x.result = r; x.done = true; }); return send(res, 200, { ok: true, pending: true, job: id }); }
   if (j.desktop_only) return send(res, 200, await runDesk(url));
   send(res, 200, await runRead(url, pc, !!j.lite));
 }).listen(PORT, () => console.log("page-reader on", PORT));
