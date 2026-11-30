@@ -42,6 +42,14 @@ const LITE_OK = /(judge\.me|judgeme|loox\.io|yotpo|okendo|stamped\.io|reviews\.i
 const siteOf = (h) => String(h || "").toLowerCase().split(".").slice(-2).join(".");
 async function open(ctx, url, lite = false) {
   const page = await ctx.newPage();
+  // A navigation in the middle of a step (Giva on Render, 30 Nov: its hop to checkout.giva.co came 90 s in, mid-measure,
+  // "Execution context was destroyed") makes that step wait for the new page and run again, up to 3 times.
+  const ev = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => { for (let k = 0; ; k++) { try { return await ev(fn, arg); } catch (e) {
+    if (k < 3 && /execution context was destroyed|because of a navigation|cannot find context/i.test(String((e && e.message) || ""))) { await page.waitForLoadState("domcontentloaded", { timeout: 20000 }).catch(() => {}); await sleep(1500); continue; }
+    throw e; } } };
+  // Test only: imitate a slow host's CPU (TROO_CPU_THROTTLE=6 locally behaves like Render free).
+  if (+process.env.TROO_CPU_THROTTLE > 1) { try { const cdp = await ctx.newCDPSession(page); await cdp.send("Emulation.setCPUThrottlingRate", { rate: +process.env.TROO_CPU_THROTTLE }); } catch { /* not Chromium */ } }
   // Stay on the product page: a script that moves the page to another site (Giva on Render, 30 Nov: a foreign visitor,
   // or a confirmed location, is sent to checkout.giva.co, which loads as a browser error page) is cancelled, so the
   // screens and text are the product page's. Server redirects (giva.co -> www.giva.co) are not affected.
