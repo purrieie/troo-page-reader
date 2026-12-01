@@ -34,7 +34,31 @@ function okUrl(u) {
 }
 
 import { MEASURE, DOMREAD, STICKY, REVIEWS, FOCUSINFO, POPWATCH, CTAMEASURE } from "./page-fns.mjs";
+// The reader runs outside India (Render, Singapore), so Indian stores can greet it with a country or region pop-up that
+// an Indian shopper never sees (Noise, 1 Dec: "You are visiting a website that is different from your current country
+// or region ... Continue", which covered the page for the screenshot and the grader). It is hidden, never clicked:
+// its buttons send the reader to another country's store. Returns how many it hid.
+const GEO_HIDE = () => {
+  const GEO = /(different|another|other) (from your )?(current )?(country|region)|(country|region) (is|seems|looks) different|you('re| are) (visiting|browsing|located|in) .{0,40}(country|region|outside)|choose (your )?(country|region|location|store)|select (your )?(country|region|store)|(go|switch|redirect\w*) to (the |your )?(local|international|regional|global|us|uk|uae) (site|store|website)|international (visitors?|customers?|shoppers?)|ship(s|ping)? to your (country|region)|not available in your (country|region)/i;
+  const cover = (e) => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return (s.position === "fixed" || s.position === "absolute" || s.position === "sticky") && s.display !== "none" && s.visibility !== "hidden" && r.width >= innerWidth * 0.6 && r.height >= 80; };
+  let hid = 0;
+  for (const e of document.querySelectorAll("body *")) {
+    if (!cover(e)) continue;
+    const t = (e.innerText || "").replace(/\s+/g, " ").trim();
+    if (!t || t.length > 700 || !GEO.test(t)) continue;
+    if (e.closest("[data-troo-geo]")) continue;
+    e.setAttribute("data-troo-geo", "1"); e.style.setProperty("display", "none", "important"); hid++;
+  }
+  if (hid) {
+    // the dimmed backdrop that came with it: a full-screen layer with nothing written on it
+    for (const e of document.querySelectorAll("body *")) { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+      if (s.position === "fixed" && r.width >= innerWidth * 0.9 && r.height >= innerHeight * 0.9 && !(e.innerText || "").trim() && !e.querySelector("img,video,iframe,canvas")) e.style.setProperty("display", "none", "important"); }
+    for (const e of [document.documentElement, document.body]) if (getComputedStyle(e).overflow === "hidden" || getComputedStyle(e).overflowY === "hidden") e.style.setProperty("overflow", "auto", "important");
+  }
+  return hid;
+};
 async function closePopups(page) {
+  const geo = await page.evaluate(GEO_HIDE).catch(() => 0); if (geo) page.__geoHidden = (page.__geoHidden || 0) + geo;
   await page.keyboard.press("Escape").catch(() => {});
   await page.evaluate(() => { for (const e of document.querySelectorAll('[aria-label*="close" i],[class*="close" i][role=button],button[class*="close" i],.klaviyo-close-form,.needsclick button[aria-label]')) { const r = e.getBoundingClientRect(); const d = e.closest('[role=dialog],[aria-modal=true],[class*="popup" i],[class*="modal" i]'); if (d && r.width > 0) try { e.click(); } catch {} } }).catch(() => {});
 }
@@ -112,6 +136,7 @@ async function open(ctx, url, lite = false) {
   }
   await sleep(1200); await closePopups(page);
   await settle(page);
+  { const g = await page.evaluate(GEO_HIDE).catch(() => 0); if (g) { page.__geoHidden = (page.__geoHidden || 0) + g; await sleep(300); } }
   return page;
 }
 // Wait until the page stops changing: review stars, prices and badges from apps (Judge.me, Yotpo, offer widgets) often
@@ -141,6 +166,7 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
     const gate = await page.evaluate(() => `${document.title} ${(document.body && document.body.innerText || "").slice(0, 600)}`).catch(() => "");
     if (/just a moment|attention required|verify you are human|access (blocked|denied)|request blocked|are you a robot|captcha|checking your browser|unusual traffic/i.test(gate) && gate.length < 1200)
       return { ok: false, blocked: true, reason: "The store showed a bot check or block page to the reader." };
+    if (page.__geoHidden) steps.push("hid a country pop-up (the reader is outside India)");
     mark("opened"); const m = await page.evaluate(MEASURE, 844); steps.push("measured first screen"); mark("measured");
     const dom = await page.evaluate(DOMREAD).catch(() => null);
     const foldShot = await page.screenshot({ type: "jpeg", quality: 60, timeout: 15000 }).then((x) => "data:image/jpeg;base64," + x.toString("base64")).catch(() => null);
