@@ -163,9 +163,22 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
   try {
     const page = await open(ctx, url, lite); const home = page.url();
     // A bot-check or block page is reported as such, never read as the product (spec: "reported as not reached").
-    const gate = await page.evaluate(() => `${document.title} ${(document.body && document.body.innerText || "").slice(0, 600)}`).catch(() => "");
-    if (/just a moment|attention required|verify you are human|access (blocked|denied)|request blocked|are you a robot|captcha|checking your browser|unusual traffic/i.test(gate) && gate.length < 1200)
-      return { ok: false, blocked: true, reason: "The store showed a bot check or block page to the reader." };
+    // Bot checks (Cloudflare's "Just a moment", Rare Carat, 1 Dec) often clear on their own in a real browser after a few
+    // seconds, or on a reload, as a shopper's refresh does. So the reader waits up to 15 s, reloads once and waits again
+    // before reporting the page as blocked.
+    const GATE = /just a moment|attention required|verify you are human|access (blocked|denied)|request blocked|are you a robot|captcha|checking your browser|unusual traffic|security check|one more step/i;
+    const gated = async () => { const g = await page.evaluate(() => `${document.title} ${(document.body && document.body.innerText || "").slice(0, 600)}`).catch(() => ""); return GATE.test(g) && g.length < 1200; };
+    if (await gated()) {
+      let cleared = false;
+      for (let round = 0; round < 2 && !cleared; round++) {
+        if (round === 1) { await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {}); }
+        for (let t = 0; t < 15 && !cleared; t++) { await sleep(1000); if (!(await gated())) cleared = true; }
+      }
+      if (!cleared) return { ok: false, blocked: true, reason: "The store showed a bot check or block page to the reader, also after waiting and a reload." };
+      steps.push("waited out a bot check");
+      await page.waitForLoadState("domcontentloaded", { timeout: 15000 }).catch(() => {});
+      await sleep(1500); await closePopups(page); await settle(page);
+    }
     if (page.__geoHidden) steps.push("hid a country pop-up (the reader is outside India)");
     mark("opened"); const m = await page.evaluate(MEASURE, 844); steps.push("measured first screen"); mark("measured");
     const dom = await page.evaluate(DOMREAD).catch(() => null);
