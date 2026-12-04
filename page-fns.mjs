@@ -123,20 +123,10 @@ export const DOMREAD = () => {
     crumbs: (() => { const b = document.querySelector('[aria-label*="breadcrumb" i],[class*="breadcrumb" i],[id*="breadcrumb" i]'); return b ? (b.innerText || "").replace(/\s+/g, " ").trim().slice(0, 300) : null; })(),
     category_meta: (document.querySelector('meta[property="product:category"],meta[name="product:category"],meta[name="google_product_category"]') || {}).content || null };
 };
-export const STICKY = () => {
-  const RE = /add to (cart|bag|basket)|buy (it )?now|order now/i;
-  const pinned = (x) => { for (; x; x = x.parentElement) { const p = getComputedStyle(x).position; if (p === "fixed" || p === "sticky") return true; } return false; };
-  if ([...document.querySelectorAll("button,input[type=submit],a,[role=button]")].some((e) => {
-    const r = e.getBoundingClientRect(); if (!(r.width > 0 && r.top >= 0 && r.bottom <= innerHeight)) return false;
-    return RE.test((e.innerText || e.value || "").trim()) && pinned(e); })) return true;
-  // 3 Dec: some stores build the bar's buttons from plain divs (The Whole Truth: a fixed bar "ADD TO CART BUY NOW"),
-  // so also accept a fixed or sticky bar near the bottom whose text is a buy action
-  return [...document.querySelectorAll("body *")].some((x) => {
-    const cs = getComputedStyle(x); if (!(cs.position === "fixed" || cs.position === "sticky") || cs.display === "none" || cs.visibility === "hidden" || +cs.opacity === 0) return false;
-    const r = x.getBoundingClientRect(); if (!(r.width > innerWidth * 0.5 && r.height > 20 && r.height < innerHeight * 0.4 && r.top >= innerHeight * 0.45 && r.bottom <= innerHeight + 2)) return false;
-    return RE.test(String(x.innerText || "").slice(0, 160));
-  });
-};
+export const STICKY = () => [...document.querySelectorAll("button,input[type=submit],a,[role=button]")].some((e) => {
+  const r = e.getBoundingClientRect(); if (!(r.width > 0 && r.top >= 0 && r.bottom <= innerHeight)) return false;
+  if (!/add to (cart|bag|basket)|buy (it )?now|order now/i.test((e.innerText || e.value || "").trim())) return false;
+  for (let x = e; x; x = x.parentElement) { const p = getComputedStyle(x).position; if (p === "fixed" || p === "sticky") return true; } return false; });
 
 // Reviews shown on the page itself (any review app or a custom one): text and stars of each review block, plus the
 // total the page claims. Used when no review app's own data could be read. Run after scrolling, so lazy widgets load.
