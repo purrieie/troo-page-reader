@@ -10,12 +10,25 @@ const MAX_H = 9000; // screenshot height cap, px
 const LOW_MEM = process.env.LOW_MEM === "1"; // small hosts (Render free, 512 MB): one page at a time
 const IMG_CAP = 2 * 1024 * 1024, PIXEL = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
 let browser = null, running = 0; const queue = [];
-const getBrowser = async () => (browser && browser.isConnected() ? browser : (browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", ...(LOW_MEM ? ["--no-zygote", "--renderer-process-limit=2", "--js-flags=--max-old-space-size=256",
+// TEST BRANCH browserbase-test: when BROWSERBASE_API_KEY is set, every read gets its own remote Chrome on Browserbase
+// (Singapore by default) instead of a local Chrome. Requests are not intercepted then: each intercepted request would
+// travel Browserbase -> this reader -> back.
+const BB = process.env.BROWSERBASE_API_KEY || "", BB_PROJECT = process.env.BROWSERBASE_PROJECT_ID || "";
+const BB_REGION = process.env.BB_REGION || "ap-southeast-1", BB_MAX = Number(process.env.BB_MAX || 3), BB_PROXY = process.env.BB_PROXY === "1";
+async function bbBrowser() {
+  const r = await fetch("https://api.browserbase.com/v1/sessions", { method: "POST", headers: { "content-type": "application/json", "X-BB-API-Key": BB },
+    body: JSON.stringify({ projectId: BB_PROJECT, region: BB_REGION, proxies: BB_PROXY, timeout: 300 }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.connectUrl) throw new Error("browserbase session failed: " + r.status + " " + JSON.stringify(j).slice(0, 160));
+  console.log("browserbase session", j.id, BB_REGION, BB_PROXY ? "proxy" : "");
+  return chromium.connectOverCDP(j.connectUrl, { timeout: 30000 });
+}
+const getBrowser = async () => BB ? bbBrowser() : (browser && browser.isConnected() ? browser : (browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", ...(LOW_MEM ? ["--no-zygote", "--renderer-process-limit=2", "--js-flags=--max-old-space-size=256",
   // 512 MB: embedded widgets (chat, reviews, payment frames) each got their own Chrome process; share one (Giva, 30 Nov)
   "--disable-site-isolation-trials", "--disable-features=site-per-process,IsolateOrigins,TranslateUI,OptimizationHints,MediaRouter", "--disable-extensions", "--mute-audio"] : [])] })));
 // Phone reads go before desktop screens (pri 1 vs 0): an audit waits on its phone read, the desktop screen is an extra.
 let heldAt = 0; // when the browser slot was last handed out
-const slot = (pri = 1) => new Promise((res) => { if (running < (LOW_MEM ? 1 : 2)) { running++; heldAt = Date.now(); res(); } else queue.push({ res, pri }); });
+const slot = (pri = 1) => new Promise((res) => { if (running < (LOW_MEM ? 1 : BB ? BB_MAX : 2)) { running++; heldAt = Date.now(); res(); } else queue.push({ res, pri }); });
 const free = () => { if (!queue.length) { running--; heldAt = 0; return; } let k = 0; for (let i = 1; i < queue.length; i++) if (queue[i].pri > queue[k].pri) k = i; heldAt = Date.now(); queue.splice(k, 1)[0].res(); };
 // Chrome can hang while starting or closing, outside a read's own time limit; then the slot is never freed and every
 // later read waits forever (30 Nov: 12 jobs queued, nothing finished for 12 minutes). Close is time-boxed, and if one
@@ -94,7 +107,7 @@ async function open(ctx, url, lite = false) {
     const site = (h) => { const p = String(h).toLowerCase().replace(/^www\./, "").split("."); return p.slice(p.length >= 3 && /^(co|com|net|org|gov|ac)$/.test(p[p.length - 2]) ? -3 : -2).join("."); };
     navigation.addEventListener("navigate", (e) => { try { const to = new URL(e.destination.url).host; if (e.cancelable && !e.hashChange && to !== host && (window.__trooStrict || site(to) !== site(host))) e.preventDefault(); } catch { /* keep going */ } }); } catch { /* old browser */ } });
   if (!lite) await page.addInitScript(POPWATCH); // coverage R3: pop-ups and permission prompts (a lite read doesn't judge them)
-  await page.route("**/*", async (r) => {
+  if (!BB) await page.route("**/*", async (r) => {
     const type = r.request().resourceType();
     if (["media", "websocket"].includes(type) || TRACKERS.test(r.request().url())) return r.abort();
     if (lite && ["script", "document", "xhr", "fetch"].includes(type) && !(type === "document" && r.request().frame() === page.mainFrame())) {
@@ -357,10 +370,10 @@ const jobs = new Map();
 async function runRead(url, pc, lite = false, x = null) {
   // The clock starts once this read has the browser: time spent waiting behind another read does not count (Giva, 30 Nov:
   // a read queued behind another had ~40 s left and was cut off, so the audit said "not a product page").
-  const LIMIT = LOW_MEM ? 175000 : 80000; await slot(1); const t0 = Date.now();
+  const LIMIT = LOW_MEM ? 175000 : BB ? 120000 : 80000; await slot(1); const t0 = Date.now(); let own = null;
   try {
     if (gone(x)) return { ok: false, skipped: true, reason: "skipped: nobody was waiting for this read any more", ms: 0 };
-    const b = await getBrowser();
+    const b = await getBrowser(); if (BB) own = b;
     const dk = () => desktopShot(b, url).catch((e) => ({ error: String(e.message || e).slice(0, 160) }));
     const late = (ms) => sleep(Math.max(0, ms)).then(() => { throw new Error("took too long"); });
     let phone, desktop;
@@ -376,6 +389,7 @@ async function runRead(url, pc, lite = false, x = null) {
     // Small host: Chrome's memory grows from read to read and the reader ran out of 512 MB on Giva (30 Nov). A fresh
     // Chrome per read costs ~2 s and starts every read with the memory free.
     if (LOW_MEM && browser) { const b = browser; browser = null; await closeSoon(b); }
+    if (own) await closeSoon(own);
     free();
   }
 }
@@ -383,10 +397,10 @@ async function runRead(url, pc, lite = false, x = null) {
 // both in one read). A fresh Chrome, lite on the small host, one screenshot and the buy-box measures. The second read uses
 // it as its other-device check.
 async function runDesk(url, x = null) {
-  const LIMIT = LOW_MEM ? 90000 : 60000; await slot(0); const t0 = Date.now();
+  const LIMIT = LOW_MEM ? 90000 : BB ? 90000 : 60000; await slot(0); const t0 = Date.now(); let own = null;
   try {
     if (gone(x, 300000)) return { ok: false, skipped: true, reason: "skipped: nobody was waiting for this read any more", ms: 0 };
-    const b = await getBrowser(), ctx = await b.newContext({ viewport: { width: 1366, height: 900 }, deviceScaleFactor: 1, locale: "en-IN" });
+    const b = await getBrowser(); if (BB) own = b; const ctx = await b.newContext({ viewport: { width: 1366, height: 900 }, deviceScaleFactor: 1, locale: "en-IN" });
     try {
       const d = await Promise.race([(async () => { const page = await open(ctx, url, LOW_MEM); const m = await page.evaluate(MEASURE, 900).catch(() => null);
         const first = await page.screenshot({ type: "jpeg", quality: 70, timeout: 15000 }).then((x) => "data:image/jpeg;base64," + x.toString("base64")).catch(() => null);
@@ -395,7 +409,7 @@ async function runDesk(url, x = null) {
       return d.first ? { ok: true, ms: Date.now() - t0, desktop: d } : { ok: false, reason: "no desktop screenshot", ms: Date.now() - t0 };
     } finally { await ctx.close().catch(() => {}); }
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
-  finally { if (LOW_MEM && browser) { const bb = browser; browser = null; await closeSoon(bb); } free(); }
+  finally { if (LOW_MEM && browser) { const bb = browser; browser = null; await closeSoon(bb); } if (own) await closeSoon(own); free(); }
 }
 const send = (res, code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) }); res.end(s); };
 http.createServer(async (req, res) => {
