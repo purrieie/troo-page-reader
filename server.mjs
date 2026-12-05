@@ -428,6 +428,20 @@ async function runDesk(url, x = null) {
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
   finally { if (LOW_MEM && browser) { const bb = browser; browser = null; await closeSoon(bb); } if (own) await closeSoon(own); free(); }
 }
+// One PageSpeed call, trimmed to what the audit reads (the full answer is 5-10 MB, mostly audits it never uses).
+const PSI_AUDITS = ["first-contentful-paint", "largest-contentful-paint", "total-blocking-time", "cumulative-layout-shift", "speed-index", "interactive", "server-response-time", "final-screenshot"];
+async function psiFetch(api) {
+  const t0 = Date.now();
+  try {
+    const r = await fetch(api, { signal: AbortSignal.timeout(100000) });
+    const text = await r.text(); let d = null; try { d = JSON.parse(text); } catch { /* not JSON */ }
+    if (d && d.lighthouseResult) {
+      const lr = d.lighthouseResult, a = {}; for (const k of PSI_AUDITS) if (lr.audits && lr.audits[k]) a[k] = lr.audits[k];
+      d = { lighthouseResult: { audits: a, categories: { performance: (lr.categories || {}).performance || { score: null } }, runtimeError: lr.runtimeError, runWarnings: lr.runWarnings, lighthouseVersion: lr.lighthouseVersion, fetchTime: lr.fetchTime, fullPageScreenshot: lr.fullPageScreenshot }, loadingExperience: d.loadingExperience };
+    }
+    return { fetched: true, ok: r.ok, status: r.status, ms: Date.now() - t0, text: d ? JSON.stringify(d) : text.slice(0, 200000) };
+  } catch (e) { return { fetched: true, ok: false, status: 0, ms: Date.now() - t0, text: "", error: String(e.message || e).slice(0, 200) }; }
+}
 const send = (res, code, obj) => { const s = JSON.stringify(obj); res.writeHead(code, { "content-type": "application/json", "content-length": Buffer.byteLength(s) }); res.end(s); };
 http.createServer(async (req, res) => {
   if (req.method === "GET") return send(res, 200, { ok: true, service: "page-reader", busy: running, waiting: queue.length, waiting_phone: queue.filter((q) => q.pri > 0).length, up_s: Math.round(process.uptime()), jobs: jobs.size, low_mem: LOW_MEM, browserbase: bbOn(), bb_error: bbOn() ? null : bbLastError || null });
@@ -447,6 +461,17 @@ http.createServer(async (req, res) => {
     x.asked = Date.now();
     if (!x.done) return send(res, 200, { ok: true, pending: true, waited: Math.round((Date.now() - x.at) / 1000) });
     if (!x.handed) x.handed = Date.now(); return send(res, 200, x.result);
+  }
+  // Google PageSpeed runs here as a job, not on Supabase: a run takes up to 100 s and Supabase stops its workers on a
+  // fixed clock, so a finished run was lost before it was saved and the audit waited ~3 minutes for a restart (GIVA,
+  // 5 Dec). Here the run keeps going whatever happens to the caller, and a restarted step picks the same job up again.
+  // POST /audit/psi {api} -> {job}; the answer comes from /audit/result like a page read.
+  if (req.url.startsWith("/audit/psi")) {
+    const api = String(j.api || "");
+    if (!/^https:\/\/www\.googleapis\.com\/pagespeedonline\/v5\/runPagespeed\?/.test(api)) return send(res, 400, { ok: false, reason: "bad pagespeed address" });
+    const id = crypto.randomUUID(), x = { at: Date.now(), asked: Date.now(), done: false }; jobs.set(id, x);
+    psiFetch(api).then((r) => { x.result = r; x.done = true; });
+    return send(res, 200, { ok: true, pending: true, job: id });
   }
   const url = okUrl(j.url); if (!url) return send(res, 400, { ok: false, reason: "bad url" });
   const pc = String(j.postcode || "").replace(/\D/g, "").slice(0, 8);
