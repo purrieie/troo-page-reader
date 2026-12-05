@@ -438,12 +438,15 @@ http.createServer(async (req, res) => {
   // Reads on a slow host (Render free: a fraction of one CPU) take up to ~3 minutes, longer than one backend request may
   // last (Supabase free stops a request at 150 s). So a read can run as a job: POST /audit {async:true} answers at once
   // with a job id, and POST /audit/result {job} answers "pending" until the read is done.
-  for (const [id, x] of jobs) if (Date.now() - x.at > 15 * 60000) jobs.delete(id);
+  // A finished read is kept 3 minutes after it is first handed out: the browser and the server both poll the same read
+  // (GIVA, 5 Dec), and deleting it on the first answer made the second poller see "unknown read", count it as a crash
+  // and read the whole page again in light mode (~50 s lost).
+  for (const [id, x] of jobs) if (Date.now() - x.at > 15 * 60000 || (x.handed && Date.now() - x.handed > 180000)) jobs.delete(id);
   if (req.url.startsWith("/audit/result")) {
     const x = jobs.get(String(j.job || "")); if (!x) return send(res, 200, { ok: false, reason: "unknown or expired read" });
     x.asked = Date.now();
     if (!x.done) return send(res, 200, { ok: true, pending: true, waited: Math.round((Date.now() - x.at) / 1000) });
-    jobs.delete(String(j.job)); return send(res, 200, x.result);
+    if (!x.handed) x.handed = Date.now(); return send(res, 200, x.result);
   }
   const url = okUrl(j.url); if (!url) return send(res, 400, { ok: false, reason: "bad url" });
   const pc = String(j.postcode || "").replace(/\D/g, "").slice(0, 8);
