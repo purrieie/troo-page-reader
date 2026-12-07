@@ -17,13 +17,20 @@ let browser = null, running = 0; const queue = [];
 // too many at once) the reader falls back to its own Chrome, with the small-host limits, for a while. Remove the key on
 // Render to go back to the old reader completely.
 const BB = process.env.BROWSERBASE_API_KEY || "", BB_PROJECT = process.env.BROWSERBASE_PROJECT_ID || "";
-const BB_REGION = process.env.BB_REGION || "ap-southeast-1", BB_MAX = Number(process.env.BB_MAX || 3), BB_PROXY = process.env.BB_PROXY === "1";
-async function bbBrowser() {
+const BB_REGION = process.env.BB_REGION || "ap-southeast-1", BB_MAX = Number(process.env.BB_MAX || 3);
+// Proxies (paid plan, 7 Dec): Browserbase's residential proxies plus its CAPTCHA solver get past most bot checks, but the
+// plan has 1 GB of proxy traffic a month and a product page is 5 to 15 MB. So BB_PROXY=auto (the default) opens a page
+// without a proxy first and uses one only when the store showed a bot check or block page. BB_PROXY=1 always uses one,
+// BB_PROXY=0 never. BB_PROXY_COUNTRY picks where the proxy is (IN by default: most stores we read are Indian, and an
+// Indian address also avoids the country pop-ups; set it empty for any country).
+const BB_PROXY = (process.env.BB_PROXY || "auto").toLowerCase(), BB_PROXY_COUNTRY = process.env.BB_PROXY_COUNTRY ?? "IN";
+async function bbBrowser(proxy = BB_PROXY === "1") {
+  const proxies = proxy ? (BB_PROXY_COUNTRY ? [{ type: "browserbase", geolocation: { country: BB_PROXY_COUNTRY } }] : true) : false;
   const r = await fetch("https://api.browserbase.com/v1/sessions", { method: "POST", headers: { "content-type": "application/json", "X-BB-API-Key": BB },
-    body: JSON.stringify({ projectId: BB_PROJECT, region: BB_REGION, proxies: BB_PROXY, timeout: 300 }) });
+    body: JSON.stringify({ projectId: BB_PROJECT, region: BB_REGION, proxies, browserSettings: { solveCaptchas: true }, timeout: 300 }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || !j.connectUrl) { const e = new Error("browserbase session failed: " + r.status + " " + JSON.stringify(j).slice(0, 160)); e.status = r.status; throw e; }
-  console.log("browserbase session", j.id, BB_REGION, BB_PROXY ? "proxy" : "");
+  console.log("browserbase session", j.id, BB_REGION, proxy ? "proxy " + (BB_PROXY_COUNTRY || "any") : "");
   const b = await chromium.connectOverCDP(j.connectUrl, { timeout: 30000 }); REMOTE.add(b); return b;
 }
 const REMOTE = new WeakSet(); // browsers that live on Browserbase
@@ -400,7 +407,20 @@ async function runRead(url, pc, lite = false, x = null) {
       phone = await Promise.race([phoneRead(b, url, pc, lite, t0 + LIMIT - 45000), late(LIMIT - 5000)]);
       desktop = { error: "desktop screen skipped on the small host" };
     } else [phone, desktop] = await Promise.race([Promise.all([phoneRead(b, url, pc, lite, t0 + LIMIT - 30000), dk()]), late(LIMIT)]);
-    return { ok: true, ms: Date.now() - t0, lite, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null };
+    // Blocked without a proxy: open the page once more through a residential proxy, with the CAPTCHA solver on (BB_PROXY=auto).
+    let proxied = false;
+    if (phone && phone.blocked && own && BB_PROXY === "auto" && !gone(x)) {
+      console.log("page-reader: bot check without a proxy, trying again through one", url);
+      await closeSoon(own); own = null;
+      const pb = await bbBrowser(true).catch((e) => { console.log("proxy session failed:", String(e.message || e).slice(0, 160)); return null; });
+      if (pb) {
+        own = pb; proxied = true; const t1 = Date.now();
+        const again = await Promise.race([phoneRead(pb, url, pc, lite, t1 + 100000), late(110000)]).catch((e) => ({ ok: false, reason: String(e.message || e).slice(0, 200) }));
+        if (again && !again.blocked && again.ok !== false) { phone = again; (phone.steps = phone.steps || []).push("opened through a proxy after a bot check"); }
+        if (desktop && !desktop.full && !phone.blocked) desktop = await Promise.race([desktopShot(pb, url), late(40000)]).catch((e) => ({ error: String(e.message || e).slice(0, 160) }));
+      }
+    }
+    return { ok: true, ms: Date.now() - t0, lite, proxied, phone, desktop: desktop && desktop.full ? desktop : null, desktop_error: desktop && desktop.error || null };
   } catch (e) { return { ok: false, reason: String(e.message || e).slice(0, 200), ms: Date.now() - t0 }; }
   finally {
     // Small host: Chrome's memory grows from read to read and the reader ran out of 512 MB on Giva (30 Nov). A fresh
