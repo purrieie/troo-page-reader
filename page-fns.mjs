@@ -7,8 +7,8 @@ export const MEASURE = (foldH) => {
     if (!(r.width > 0 && r.height > 0) || r.right <= 0 || r.left >= innerWidth) return false; return !e.closest('[aria-hidden="true"],[inert]'); };
   // On the first screen = visible AND actually on top at its own spot (not covered by a drawer, not clipped away).
   const onTop = (e) => { const r = e.getBoundingClientRect(); const x = Math.min(innerWidth - 1, Math.max(0, r.left + Math.min(r.width, 40) / 2)), y = Math.min(foldH - 1, Math.max(0, r.top + Math.min(r.height, 20) / 2)); const h = document.elementFromPoint(x, y); return !!h && (h === e || e.contains(h) || h.contains(e)); };
-  const leaves = [...document.querySelectorAll("body *")].filter((e) => !["SCRIPT", "STYLE", "NOSCRIPT", "SVG", "PATH"].includes(e.tagName) && [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 1) && vis(e));
-  const fold = leaves.filter((e) => { const r = e.getBoundingClientRect(); return r.top < foldH && r.bottom > 0 && onTop(e); }).map((e) => e.innerText.trim()).filter(Boolean);
+  const leaves = [...document.querySelectorAll("body *")].filter((e) => e instanceof HTMLElement && !["SCRIPT", "STYLE", "NOSCRIPT", "SVG", "PATH"].includes(e.tagName) && [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 1) && vis(e));
+  const fold = leaves.filter((e) => { const r = e.getBoundingClientRect(); return r.top < foldH && r.bottom > 0 && onTop(e); }).map((e) => (e.innerText || "").trim()).filter(Boolean);
   // Text visible before opening anything: the page's text minus closed off-canvas menus and aria-hidden blocks.
   let before = document.body.innerText;
   const hiddenRoots = [...document.querySelectorAll("body *")].filter((e) => { const r = e.getBoundingClientRect(); return (r.width > 0 && (r.right <= 0 || r.left >= innerWidth)) || e.matches('[aria-hidden="true"],[inert]'); });
@@ -19,7 +19,7 @@ export const MEASURE = (foldH) => {
   const bgOf = (e) => { for (let x = e; x; x = x.parentElement) { const s = getComputedStyle(x); if (s.backgroundImage && s.backgroundImage !== "none") return null; const c = rgb(s.backgroundColor); if (c && c.a > 0.9) return c; } return { r: 255, g: 255, b: 255, a: 1 }; };
   let checked = 0, lowContrast = 0, small = 0, minFont = 99; const lowEx = [], smallEx = [];
   for (const e of leaves.slice(0, 1500)) {
-    const s = getComputedStyle(e), fs = parseFloat(s.fontSize), t = e.innerText.trim().slice(0, 60); if (!t || t.length < 3) continue;
+    const s = getComputedStyle(e), fs = parseFloat(s.fontSize), t = (e.innerText || "").trim().slice(0, 60); if (!t || t.length < 3) continue;
     checked++; minFont = Math.min(minFont, fs); if (fs < 12) { small++; if (smallEx.length < 4) smallEx.push(`${t} (${fs}px)`); }
     const fg = rgb(s.color), bg = bgOf(e); if (!fg || !bg) continue;
     const L1 = lum(fg), L2 = lum(bg), ratio = (Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05);
