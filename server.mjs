@@ -272,7 +272,26 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
         if (!hiddenText(panel)) continue;
         try { e.click(); n++; } catch {}
       }
-      return n; }).catch(() => 0);
+      // "View more" / "Read more" inside the opened sections (Plum, 8 Dec: the full INCI list sat behind "View more" in
+      // the Ingredients section, was never read, and "add the full ingredient list" became the top fix). Buttons and
+      // in-page links only, never menus, review widgets or links that leave the page; a label nested in another match is
+      // tapped once, through its outermost match.
+      const MORE = /^\s*\+?\s*(view|read|show|see|know)\s+(more|all|full|details)(\s+(details|ingredients|description|info))?\s*\+?\s*$/i;
+      const REV = '[class*="review" i],[id*="review" i],[class*="jdgm" i],[class*="yotpo" i],[class*="okeReviews" i],[class*="stamped" i],[class*="loox" i]';
+      const cand = [...document.querySelectorAll("button,a,[role=button],span,div,p,label")].filter((e) => {
+        if (e.children.length > 2 || inMenu(e) || e.closest(REV)) return false;
+        const t = (e.innerText || "").trim(); if (!t || t.length > 30 || !MORE.test(t)) return false;
+        if (e.tagName === "A") { const h = e.getAttribute("href") || ""; if (h && !h.startsWith("#") && !h.startsWith("javascript")) return false; }
+        return e.offsetHeight > 0;
+      });
+      const set = new Set(cand); let more = 0;
+      for (const e of cand) {
+        if (more >= 20) break;
+        let up = e.parentElement, inner = false; while (up && up !== document.body) { if (set.has(up)) { inner = true; break; } up = up.parentElement; }
+        if (inner) continue;
+        try { e.click(); more++; } catch {}
+      }
+      return n + more; }).catch(() => 0);
     await sleep(1200); if (page.url() !== home) { await page.goBack().catch(() => {}); await sleep(1500); }
     steps.push(`opened ${opened} sections`);
     // If a menu, drawer or popup now covers the middle of the screen, close it before the postcode step.
