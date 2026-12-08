@@ -313,24 +313,33 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
     const tapped = lite ? null : await page.evaluate(async () => {
       const MENU = 'header,nav,footer,[role=navigation],[class*="drawer" i],[class*="menu" i],[id*="menu" i],[id*="drawer" i]';
       const inMenu = (e) => { for (let x = e; x && x !== document.body && x !== document.documentElement; x = x.parentElement) if (x.matches(MENU)) return true; return false; };
-      const SKIP = /\b(add to (cart|bag|basket)|buy|checkout|check out|pay|order now|subscribe|notify|wish ?list|save for later|log ?in|sign ?(in|up)|register|account|share|copy link|write a review|submit|apply|redeem|chat|whatsapp|call us|close|cancel|remove|delete|qty|quantity|increase|decrease|accept|reject|allow|cookie|language|currency|country)\b/i;
+      const SKIP = /\b(add to (cart|bag|basket)|buy|checkout|check out|pay|order now|subscribe|notify|wish ?list|save for later|log ?in|sign ?(in|up)|register|account|share|copy link|write a review|submit|apply|redeem|chat|whatsapp|call us|close|cancel|remove|delete|qty|quantity|increase|decrease|accept|reject|allow|cookie|language|currency|country|quick ?(add|view|shop|buy)|choose options|select options)\b/i;
       const VARIANT = '[class*="swatch" i],[class*="variant" i],[class*="option" i],[class*="size-selector" i],[class*="qty" i],[class*="quantity" i],[name*="option" i],[data-option],[data-variant]';
       const seen = new Set(); let taps = 0; const shown = [];
       const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 4 && r.height > 4 && getComputedStyle(e).visibility !== "hidden"; };
       const dialogs = () => [...document.querySelectorAll('[role=dialog],[aria-modal=true],dialog[open],[class*="modal" i],[class*="popup" i]')].filter((d) => vis(d) && (d.innerText || "").trim().length > 20);
       const start = Date.now();
-      const cands = [...document.querySelectorAll('button,[role=button],[role=tab],summary,a[href^="#"],a[href^="javascript"],a:not([href]),[aria-haspopup],[data-toggle],[data-bs-toggle]')];
+      // size charts and fit guides are often a plain clickable div or span inside the size picker (Andamen, 8 Dec)
+      const GUIDE = /size ?(chart|guide)|find (my|your) (size|fit)|fit guide|how to measure|measurement/i;
+      const isG = (e) => { const t = (e.innerText || "").trim(); return t.length > 3 && t.length < 40 && GUIDE.test(t) && getComputedStyle(e).cursor === "pointer"; };
+      const guides = [...document.querySelectorAll("div,span,p,label")].filter((e) => isG(e) && ![...e.querySelectorAll("div,span,p,label,a,button")].some(isG)); // the innermost one: "Find my size | Size chart" is two links
+      const cands = [...guides, ...document.querySelectorAll('button,[role=button],[role=tab],summary,a[href^="#"],a[href^="javascript"],a:not([href]),[aria-haspopup],[data-toggle],[data-bs-toggle]')];
       for (const e of cands) {
         if (taps >= 60 || Date.now() - start > 9000) break;
-        if (seen.has(e) || !vis(e) || inMenu(e) || e.closest(VARIANT) || e.closest("form[action*='cart' i]") || (e.type === "submit" && e.form) || e.disabled) continue;
+        const isGuide = GUIDE.test((e.innerText || "") + " " + (e.getAttribute("aria-label") || "")) && (e.innerText || "").length < 40;
+        if (seen.has(e) || !vis(e) || inMenu(e) || (e.closest(VARIANT) && !isGuide) || (e.closest("form[action*='cart' i]") && !isGuide) || (e.type === "submit" && e.form) || e.disabled) continue;
+        // other products' cards (recommendations, quick add / quick view) tell nothing about this product (Andamen, 8 Dec)
+        if (e.closest('[class*="product-card" i],[class*="card-product" i],[class*="card-wrapper" i],[class*="recommend" i],[class*="related" i],[class*="upsell" i],[class*="cross-sell" i],[class*="quick-view" i],[class*="quickview" i],[class*="quick-shop" i],quick-add-modal')) continue;
         const t = ((e.innerText || "") + " " + (e.getAttribute("aria-label") || "") + " " + (e.getAttribute("title") || "")).trim();
         if (SKIP.test(t) || t.length > 60) continue;
         if (e.matches("summary") && e.parentElement && e.parentElement.open) continue;
         if (e.getAttribute("aria-expanded") === "true") continue;
         seen.add(e);
-        const before = new Set(dialogs());
+        const before = new Set(dialogs()), lines0 = isGuide ? new Set(document.body.innerText.split("\n").map((l) => l.trim())) : null;
         try { e.click(); taps++; } catch { continue; }
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, isGuide ? 900 : 120));
+        // a size chart can open in a plain panel that is no dialog: keep the lines it added to the page
+        if (lines0) { const add = document.body.innerText.split("\n").map((l) => l.trim()).filter((l) => l && !lines0.has(l)).join(" ").slice(0, 2500); if (add.length > 40 && !shown.includes(add)) shown.push(add); }
         for (const d of dialogs()) if (!before.has(d)) {
           const txt = (d.innerText || "").trim().replace(/\s+/g, " ").slice(0, 1500);
           if (txt && !shown.some((x) => x === txt)) shown.push(txt);
@@ -351,7 +360,10 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
       await page.keyboard.press("Escape").catch(() => {}); await sleep(500);
       if (await covered()) await page.evaluate(() => { document.querySelectorAll("details[open]").forEach((d) => { const r = d.getBoundingClientRect(); if (r.height >= innerHeight * 0.5 || d.querySelector('[class*="drawer" i],[class*="menu" i]')) d.open = false; });
         const c = [...document.querySelectorAll('[aria-label*="close" i],button[class*="close" i],[class*="close" i][role=button]')].find((e) => e.getBoundingClientRect().width > 0); if (c) c.click(); }).catch(() => {});
-      await sleep(600); steps.push((await covered()) ? "an overlay still covers the page" : "closed an overlay");
+      await sleep(600);
+      if (process.env.TROO_DEBUG && await covered()) { await page.screenshot({ path: process.env.TROO_DEBUG + "/covered.jpg", type: "jpeg", quality: 50 }).catch(() => {});
+        console.log("covered by", JSON.stringify(await page.evaluate(() => { const out = []; for (let x = document.elementFromPoint(innerWidth / 2, innerHeight / 2); x && x !== document.body; x = x.parentElement) { const s = getComputedStyle(x), r = x.getBoundingClientRect(); if (s.position === "fixed" || s.position === "sticky") out.push({ tag: x.tagName, id: x.id, cls: String(x.className).slice(0, 90), pos: s.position, op: s.opacity, r: [Math.round(r.top), Math.round(r.height), Math.round(r.width)], tl: (x.innerText || "").length, text: (x.innerText || "").replace(/\s+/g, " ").slice(0, 120) }); } return out; }).catch(() => null))); }
+      steps.push((await covered()) ? "an overlay still covers the page" : "closed an overlay");
     }
     // type the public postcode. Many stores hide the field until a "Check" / "Enter pincode" tap opens a small overlay,
     // so: look for a visible field; if none, tap the delivery-check trigger and look again (overlays allowed).

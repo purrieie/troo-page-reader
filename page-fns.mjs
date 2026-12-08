@@ -240,7 +240,8 @@ export const CTAMEASURE = () => {
 // read, screens aur scans asli page dikhayein"). A layer counts when it is fixed (or a dialog) and covers 30% or more of
 // the phone screen at the middle, upper or lower point: newsletter and offer pop-ups, spin wheels, bottom sheets, menus
 // left open after a tap. Sticky buy bars, chat bubbles and headers are smaller and are left alone. A layer that holds the
-// product's buy form or its title is never touched. First its own close button is pressed (close, x, no thanks, maybe
+// product's own buy form (the first one on the page) or its title is never touched; a quick-add pop-up for another
+// product holds a buy form too and is closed (Andamen, 8 Dec). First its own close button is pressed (close, x, no thanks, maybe
 // later); if it is still there half a second later it is hidden, with its dimmed backdrop, and page scrolling unlocked.
 // Pop-ups seen before the reader starts tapping are still recorded for the pop-up checks (window.__trooPop) first.
 // Country / region pop-ups are GEO_HIDE's job (their buttons send the reader to another store), so they are not clicked.
@@ -251,7 +252,7 @@ export const LAYERS = () => {
     for (let e = document.elementFromPoint(x, y); e && e !== document.body && e !== document.documentElement; e = e.parentElement) {
       const s = getComputedStyle(e); if (s.position !== "fixed" && !e.matches("[role=dialog],[aria-modal=true],dialog[open]")) continue;
       if (cov(e.getBoundingClientRect()) < 0.3) continue;
-      if (e.closest("[data-troo-geo]") || e.querySelector('form[action*="/cart/add"],h1') || e.getBoundingClientRect().height > vh * 1.6 || (e.innerText || "").length > 3000) break;
+      if (e.closest("[data-troo-geo]") || (e.querySelector("h1") || e.contains(document.querySelector('form[action*="/cart/add"]'))) || e.getBoundingClientRect().height > vh * 1.6 || (e.innerText || "").length > 3000) break;
       out.add(e); break;
     }
   }
@@ -266,7 +267,7 @@ export const DISMISS = async (record) => {
       for (let e = document.elementFromPoint(x, y); e && e !== document.body && e !== document.documentElement; e = e.parentElement) {
         const s = getComputedStyle(e); if (s.position !== "fixed" && !e.matches("[role=dialog],[aria-modal=true],dialog[open]")) continue;
         if (cov(e.getBoundingClientRect()) < 0.3) continue;
-        if (e.closest("[data-troo-geo]") || e.querySelector('form[action*="/cart/add"],h1') || e.getBoundingClientRect().height > vh * 1.6 || (e.innerText || "").length > 3000) break;
+        if (e.closest("[data-troo-geo]") || (e.querySelector("h1") || e.contains(document.querySelector('form[action*="/cart/add"]'))) || e.getBoundingClientRect().height > vh * 1.6 || (e.innerText || "").length > 3000) break;
         out.add(e); break;
       }
     }
