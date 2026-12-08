@@ -294,6 +294,43 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
       return n + more; }).catch(() => 0);
     await sleep(1200); if (page.url() !== home) { await page.goBack().catch(() => {}); await sleep(1500); }
     steps.push(`opened ${opened} sections`);
+    // Tap every other in-page button once (Jaanya, 8 Dec: "har ek button daba ke dekhe"). Sections, "View more", tabs,
+    // size guides, info icons, FAQ rows, carousel arrows: whatever a shopper could tap to see more. Never buying, account,
+    // sharing, review-writing, variant or quantity controls, menus, chat, or links that leave the page. Text that a tap
+    // shows in a pop-up (a size chart, a delivery note) is kept, then the pop-up is closed.
+    const tapped = lite ? null : await page.evaluate(async () => {
+      const MENU = 'header,nav,footer,[role=navigation],[class*="drawer" i],[class*="menu" i],[id*="menu" i],[id*="drawer" i]';
+      const inMenu = (e) => { for (let x = e; x && x !== document.body && x !== document.documentElement; x = x.parentElement) if (x.matches(MENU)) return true; return false; };
+      const SKIP = /\b(add to (cart|bag|basket)|buy|checkout|check out|pay|order now|subscribe|notify|wish ?list|save for later|log ?in|sign ?(in|up)|register|account|share|copy link|write a review|submit|apply|redeem|chat|whatsapp|call us|close|cancel|remove|delete|qty|quantity|increase|decrease|accept|reject|allow|cookie|language|currency|country)\b/i;
+      const VARIANT = '[class*="swatch" i],[class*="variant" i],[class*="option" i],[class*="size-selector" i],[class*="qty" i],[class*="quantity" i],[name*="option" i],[data-option],[data-variant]';
+      const seen = new Set(); let taps = 0; const shown = [];
+      const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 4 && r.height > 4 && getComputedStyle(e).visibility !== "hidden"; };
+      const dialogs = () => [...document.querySelectorAll('[role=dialog],[aria-modal=true],dialog[open],[class*="modal" i],[class*="popup" i]')].filter((d) => vis(d) && (d.innerText || "").trim().length > 20);
+      const start = Date.now();
+      const cands = [...document.querySelectorAll('button,[role=button],[role=tab],summary,a[href^="#"],a[href^="javascript"],a:not([href]),[aria-haspopup],[data-toggle],[data-bs-toggle]')];
+      for (const e of cands) {
+        if (taps >= 60 || Date.now() - start > 9000) break;
+        if (seen.has(e) || !vis(e) || inMenu(e) || e.closest(VARIANT) || e.closest("form[action*='cart' i]") || (e.type === "submit" && e.form) || e.disabled) continue;
+        const t = ((e.innerText || "") + " " + (e.getAttribute("aria-label") || "") + " " + (e.getAttribute("title") || "")).trim();
+        if (SKIP.test(t) || t.length > 60) continue;
+        if (e.matches("summary") && e.parentElement && e.parentElement.open) continue;
+        if (e.getAttribute("aria-expanded") === "true") continue;
+        seen.add(e);
+        const before = new Set(dialogs());
+        try { e.click(); taps++; } catch { continue; }
+        await new Promise((r) => setTimeout(r, 120));
+        for (const d of dialogs()) if (!before.has(d)) {
+          const txt = (d.innerText || "").trim().replace(/\s+/g, " ").slice(0, 1500);
+          if (txt && !shown.some((x) => x === txt)) shown.push(txt);
+          const x = d.querySelector('[aria-label*="close" i],[class*="close" i],button[data-dismiss],button[data-bs-dismiss]');
+          try { if (x) x.click(); else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); } catch {}
+          await new Promise((r) => setTimeout(r, 80));
+        }
+      }
+      return { taps, shown: shown.slice(0, 12) };
+    }).catch(() => null);
+    if (page.url() !== home) { await page.goBack().catch(() => {}); await sleep(1500); }
+    if (tapped) steps.push(`tapped ${tapped.taps} more buttons${tapped.shown.length ? `, read ${tapped.shown.length} pop-ups` : ""}`);
     // If a menu, drawer or popup now covers the middle of the screen, close it before the postcode step.
     const covered = async () => page.evaluate(() => { const h = document.elementFromPoint(innerWidth / 2, innerHeight / 2); if (!h) return false;
       for (let x = h; x && x !== document.body; x = x.parentElement) { const s = getComputedStyle(x), r = x.getBoundingClientRect(); if ((s.position === "fixed" || s.position === "sticky") && r.width >= innerWidth * 0.8 && r.height >= innerHeight * 0.5) return true; } return false; }).catch(() => false);
@@ -379,7 +416,8 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
         } catch (e) { steps.push("postcode field found, typing failed"); }
       } else steps.push("no postcode field");
     }
-    const after = await page.evaluate(() => document.body.innerText).catch(() => "");
+    // pop-up text goes first: the engine keeps only the first 24,000 characters of this text
+    const after = (tapped && tapped.shown.length ? "[Shown in pop-ups after a tap]\n" + tapped.shown.join("\n\n") + "\n[End of pop-ups]\n\n" : "") + (await page.evaluate(() => document.body.innerText).catch(() => ""));
     // Scroll down in steps so lazy review widgets load, then read the reviews shown on the page.
     mark("postcode");
     for (let k = 0; k < 14; k++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(250); }
