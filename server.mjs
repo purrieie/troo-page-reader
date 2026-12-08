@@ -443,7 +443,17 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
     }
     await clearOverlays(page, false);
     // pop-up text goes first: the engine keeps only the first 24,000 characters of this text
-    const after = (tapped && tapped.shown.length ? "[Shown in pop-ups after a tap]\n" + tapped.shown.join("\n\n") + "\n[End of pop-ups]\n\n" : "") + (await page.evaluate(() => document.body.innerText).catch(() => ""));
+    // Tables (size charts, spec and nutrition tables) are read even inside closed tabs, drawers and pop-ups: a size chart's
+    // second tab or a drawer closed after a tap still holds the numbers (Andamen, 8 Dec: front length 28.5-32.1 in was in
+    // a size-chart drawer, and the audit asked the store to add garment lengths).
+    const tables = await page.evaluate(() => { const out = [], seenT = new Set(); let total = 0;
+      for (const t of document.querySelectorAll("table")) { if (t.closest("header,nav,footer") || total > 4000) continue;
+        const rows = [...t.querySelectorAll("tr")].slice(0, 40).map((r) => [...r.children].map((c) => (c.textContent || "").replace(/\s+/g, " ").trim()).filter(Boolean).join(" | ")).filter(Boolean);
+        const txt = rows.join("\n"); if (txt.length < 20 || !/\d/.test(txt) || seenT.has(txt)) continue; seenT.add(txt);
+        const cap = (t.caption && t.caption.textContent || "").trim(); out.push((cap ? cap + "\n" : "") + txt.slice(0, 1500)); total += txt.length; }
+      return out.join("\n\n"); }).catch(() => "");
+    const after = (tapped && tapped.shown.length ? "[Shown in pop-ups after a tap]\n" + tapped.shown.join("\n\n") + "\n[End of pop-ups]\n\n" : "")
+      + (tables ? "[Tables on the page, also inside closed tabs and pop-ups]\n" + tables + "\n[End of tables]\n\n" : "") + (await page.evaluate(() => document.body.innerText).catch(() => ""));
     // Scroll down in steps so lazy review widgets load, then read the reviews shown on the page.
     mark("postcode");
     for (let k = 0; k < 14; k++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(250); }
