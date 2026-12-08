@@ -70,7 +70,7 @@ function okUrl(u) {
     return x.href; } catch { return null; }
 }
 
-import { MEASURE, DOMREAD, STICKY, REVIEWS, FOCUSINFO, POPWATCH, CTAMEASURE } from "./page-fns.mjs";
+import { MEASURE, DOMREAD, STICKY, REVIEWS, FOCUSINFO, POPWATCH, CTAMEASURE, LAYERS, DISMISS } from "./page-fns.mjs";
 // The reader runs outside India (Render, Singapore), so Indian stores can greet it with a country or region pop-up that
 // an Indian shopper never sees (Noise, 1 Dec: "You are visiting a website that is different from your current country
 // or region ... Continue", which covered the page for the screenshot and the grader). It is hidden, never clicked:
@@ -98,6 +98,15 @@ async function closePopups(page) {
   const geo = await page.evaluate(GEO_HIDE).catch(() => 0); if (geo) page.__geoHidden = (page.__geoHidden || 0) + geo;
   await page.keyboard.press("Escape").catch(() => {});
   await page.evaluate(() => { for (const e of document.querySelectorAll('[aria-label*="close" i],[class*="close" i][role=button],button[class*="close" i],.klaviyo-close-form,.needsclick button[aria-label]')) { const r = e.getBoundingClientRect(); const d = e.closest('[role=dialog],[aria-modal=true],[class*="popup" i],[class*="modal" i]'); if (d && r.width > 0) try { e.click(); } catch {} } }).catch(() => {});
+}
+// Close any pop-up covering the page (see DISMISS): Escape first, as a shopper would, then its close button, then hide it.
+// page.__pops counts what was closed, for one line in the read's steps.
+async function clearOverlays(page, record = true) {
+  const n = await page.evaluate(LAYERS).catch(() => 0); if (!n) return 0;
+  await page.keyboard.press("Escape").catch(() => {}); await sleep(350);
+  const r = await page.evaluate(DISMISS, record).catch(() => null); if (!r) return 0;
+  const done = r.clicked + r.hidden; if (r.texts.length) page.__pops = (page.__pops || 0) + Math.max(1, r.texts.length);
+  return done || r.texts.length;
 }
 async function shot(page, w) {
   const h = await page.evaluate(() => document.documentElement.scrollHeight).catch(() => 2000);
@@ -174,6 +183,7 @@ async function open(ctx, url, lite = false) {
   await sleep(1200); await closePopups(page);
   await settle(page);
   { const g = await page.evaluate(GEO_HIDE).catch(() => 0); if (g) { page.__geoHidden = (page.__geoHidden || 0) + g; await sleep(300); } }
+  await clearOverlays(page);
   return page;
 }
 // Wait until the page stops changing: review stars, prices and badges from apps (Judge.me, Yotpo, offer widgets) often
@@ -217,6 +227,7 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
       await sleep(1500); await closePopups(page); await settle(page);
     }
     if (page.__geoHidden) steps.push("hid a country pop-up (the reader is outside India)");
+    await clearOverlays(page); // a pop-up that came a few seconds after load
     mark("opened"); const m = await page.evaluate(MEASURE, 844); steps.push("measured first screen"); mark("measured");
     const dom = await page.evaluate(DOMREAD).catch(() => null);
     const foldShot = await page.screenshot({ type: "jpeg", quality: 60, timeout: 15000 }).then((x) => "data:image/jpeg;base64," + x.toString("base64")).catch(() => null);
@@ -226,6 +237,7 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
     for (let k = 0; k < 3; k++) {
       const h = await page.evaluate(() => document.documentElement.scrollHeight).catch(() => 0); if (k * 844 >= h) break;
       await page.evaluate((y) => window.scrollTo(0, y), k * 844).catch(() => {}); await sleep(450);
+      if (await clearOverlays(page)) await sleep(250); // pop-ups that open on scroll
       const x = await page.screenshot({ type: "jpeg", quality: 70, timeout: 15000 }).catch(() => null); if (x) screens.push("data:image/jpeg;base64," + x.toString("base64"));
     }
     await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
@@ -332,6 +344,7 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
     if (page.url() !== home) { await page.goBack().catch(() => {}); await sleep(1500); }
     if (tapped) steps.push(`tapped ${tapped.taps} more buttons${tapped.shown.length ? `, read ${tapped.shown.length} pop-ups` : ""}`);
     // If a menu, drawer or popup now covers the middle of the screen, close it before the postcode step.
+    await clearOverlays(page, false);
     const covered = async () => page.evaluate(() => { const h = document.elementFromPoint(innerWidth / 2, innerHeight / 2); if (!h) return false;
       for (let x = h; x && x !== document.body; x = x.parentElement) { const s = getComputedStyle(x), r = x.getBoundingClientRect(); if ((s.position === "fixed" || s.position === "sticky") && r.width >= innerWidth * 0.8 && r.height >= innerHeight * 0.5) return true; } return false; }).catch(() => false);
     if (await covered()) {
@@ -416,6 +429,7 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
         } catch (e) { steps.push("postcode field found, typing failed"); }
       } else steps.push("no postcode field");
     }
+    await clearOverlays(page, false);
     // pop-up text goes first: the engine keeps only the first 24,000 characters of this text
     const after = (tapped && tapped.shown.length ? "[Shown in pop-ups after a tap]\n" + tapped.shown.join("\n\n") + "\n[End of pop-ups]\n\n" : "") + (await page.evaluate(() => document.body.innerText).catch(() => ""));
     // Scroll down in steps so lazy review widgets load, then read the reviews shown on the page.
@@ -435,6 +449,7 @@ async function phoneRead(b, url, postcode, lite = false, deadline = Infinity) {
       reviews = again;
     }
     if (reviews && reviews.reviews.length) steps.push(`read ${reviews.reviews.length} reviews shown on the page`);
+    if (page.__pops) steps.push(`closed ${page.__pops} pop-up${page.__pops > 1 ? "s" : ""} covering the page`);
     const popups = await page.evaluate(() => window.__trooPop || null).catch(() => null);
     const cta2 = await page.evaluate(CTAMEASURE).catch(() => null); if (cta2) Object.assign(m.ui, cta2); // settled page (coverage C1)
     return { ok: true, reviews, before: m.before, chrome: m.chrome, fold: m.fold, after, ui: m.ui, facts: m.facts, dom, screens, postcode: pin, delivery, sections_opened: opened, fold_shot: foldShot, shot: full, steps, final_url: page.url(), keyboard, popups, timing: (mark("done"), timing) };

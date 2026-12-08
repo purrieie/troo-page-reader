@@ -235,3 +235,65 @@ export const CTAMEASURE = () => {
   const fg = rgb(s.color), base = own || behind;
   return { cta_contrast: Math.round(Math.max(...c) * 10) / 10, cta_text_contrast: fg && base ? Math.round(ratioOf(fg, base) * 10) / 10 : null, cta_measured: (atc.innerText || atc.value || "").trim().slice(0, 40), cta_row: row.length };
 };
+
+// Pop-ups a shopper closes before reading (8 Dec, Neeraj: "page khulte hi ya beech mein popup aaye to use band karo, taaki
+// read, screens aur scans asli page dikhayein"). A layer counts when it is fixed (or a dialog) and covers 30% or more of
+// the phone screen at the middle, upper or lower point: newsletter and offer pop-ups, spin wheels, bottom sheets, menus
+// left open after a tap. Sticky buy bars, chat bubbles and headers are smaller and are left alone. A layer that holds the
+// product's buy form or its title is never touched. First its own close button is pressed (close, x, no thanks, maybe
+// later); if it is still there half a second later it is hidden, with its dimmed backdrop, and page scrolling unlocked.
+// Pop-ups seen before the reader starts tapping are still recorded for the pop-up checks (window.__trooPop) first.
+// Country / region pop-ups are GEO_HIDE's job (their buttons send the reader to another store), so they are not clicked.
+export const LAYERS = () => {
+  const vw = innerWidth, vh = innerHeight, cov = (r) => (Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0))) / (vw * vh);
+  const out = new Set();
+  for (const [x, y] of [[vw / 2, vh / 2], [vw / 2, vh * 0.3], [vw / 2, vh * 0.75], [vw * 0.2, vh / 2], [vw * 0.8, vh / 2]]) {
+    for (let e = document.elementFromPoint(x, y); e && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+      const s = getComputedStyle(e); if (s.position !== "fixed" && !e.matches("[role=dialog],[aria-modal=true],dialog[open]")) continue;
+      if (cov(e.getBoundingClientRect()) < 0.3) continue;
+      if (e.closest("[data-troo-geo]") || e.querySelector('form[action*="/cart/add"],h1') || e.getBoundingClientRect().height > vh * 1.6 || (e.innerText || "").length > 3000) break;
+      out.add(e); break;
+    }
+  }
+  return [...out].filter((e, _, a) => !a.some((o) => o !== e && o.contains(e))).length;
+};
+export const DISMISS = async (record) => {
+  const vw = innerWidth, vh = innerHeight, P = window.__trooPop, res = { clicked: 0, hidden: 0, texts: [] };
+  const cov = (r) => (Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0)) * Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0))) / (vw * vh);
+  const txt = (e) => (e.innerText || "").replace(/\s+/g, " ").trim();
+  const layers = () => { const out = new Set();
+    for (const [x, y] of [[vw / 2, vh / 2], [vw / 2, vh * 0.3], [vw / 2, vh * 0.75], [vw * 0.2, vh / 2], [vw * 0.8, vh / 2]]) {
+      for (let e = document.elementFromPoint(x, y); e && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+        const s = getComputedStyle(e); if (s.position !== "fixed" && !e.matches("[role=dialog],[aria-modal=true],dialog[open]")) continue;
+        if (cov(e.getBoundingClientRect()) < 0.3) continue;
+        if (e.closest("[data-troo-geo]") || e.querySelector('form[action*="/cart/add"],h1') || e.getBoundingClientRect().height > vh * 1.6 || (e.innerText || "").length > 3000) break;
+        out.add(e); break;
+      }
+    }
+    return [...out].filter((e, _, a) => !a.some((o) => o !== e && o.contains(e))); }; // the outer layer only (wrapper, not its box)
+  const first = layers(); if (!first.length) return res;
+  const lock = () => ["overflow", "overflowY"].some((k) => getComputedStyle(document.body)[k] === "hidden" || getComputedStyle(document.documentElement)[k] === "hidden");
+  for (const L of first) {
+    const t = txt(L).slice(0, 160); res.texts.push(t.slice(0, 80));
+    if (record && P && !P.stopped && !P.overlays.some((o) => o.text === t) && P.overlays.length < 10) P.overlays.push({ s: Math.round((Date.now() - P.t0) / 1000), cover: Math.round(cov(L.getBoundingClientRect()) * 100), text: t, lock: lock() });
+    if (/\b(country|region)\b/i.test(t)) continue;
+    const CLOSE = /^\s*(×|✕|✖|╳|x|close|close (this|popup|pop-up|dialog|window)|no,? thanks?\.?|no thank you|maybe later|not now|skip|dismiss|later|i'?ll pass|continue (shopping|browsing)|go back)\s*!?\s*$/i;
+    const cands = [...L.querySelectorAll('[aria-label*="close" i],[aria-label*="dismiss" i],[title*="close" i],[data-dismiss],[data-bs-dismiss],[class*="close" i],[id*="close" i],button,[role=button],a,span')]
+      .filter((e) => { const r = e.getBoundingClientRect(); if (!r.width || !r.height) return false; if (e.matches("a[href]") && !/^(#|javascript)/i.test(e.getAttribute("href") || "")) return false;
+        const label = `${e.getAttribute("aria-label") || ""} ${e.getAttribute("title") || ""}`;
+        return /close|dismiss/i.test(label) || e.matches("[data-dismiss],[data-bs-dismiss]") || (/close/i.test(`${e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className} ${e.id}`) && txt(e).length < 20) || CLOSE.test(txt(e)); });
+    const c = cands.find((e) => e.matches('[aria-label*="close" i],[aria-label*="dismiss" i],[data-dismiss],[data-bs-dismiss]')) || cands[0];
+    if (c) { try { c.click(); res.clicked++; } catch (e) { /* hidden below */ } }
+  }
+  await new Promise((r) => setTimeout(r, 500));
+  const left = layers();
+  for (const L of left) { L.setAttribute("data-troo-hidden", "1"); L.style.setProperty("display", "none", "important"); res.hidden++; }
+  if (res.clicked || res.hidden) {
+    for (const e of document.querySelectorAll("body *")) { const s = getComputedStyle(e); if (s.position !== "fixed" || s.display === "none") continue; const r = e.getBoundingClientRect();
+      if (r.width >= vw * 0.9 && r.height >= vh * 0.9 && !txt(e) && !e.querySelector("img,video,iframe,canvas")) { e.setAttribute("data-troo-hidden", "1"); e.style.setProperty("display", "none", "important"); } }
+    for (const e of [document.documentElement, document.body]) { const s = getComputedStyle(e);
+      if (s.overflow === "hidden" || s.overflowY === "hidden") e.style.setProperty("overflow", "auto", "important");
+      if (e === document.body && s.position === "fixed") { e.style.setProperty("position", "static", "important"); e.style.setProperty("top", "auto", "important"); } }
+  }
+  return res;
+};
